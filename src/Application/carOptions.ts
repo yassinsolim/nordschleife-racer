@@ -445,7 +445,7 @@ export const defaultCarId = 'amg-one';
 export const carOptionsById = carOptions.reduce((acc, option) => {
     acc[option.id] = option;
     return acc;
-}, {} as Record<string, CarOption>);
+}, Object.create(null) as Record<string, CarOption>);
 
 const CAR_STORAGE_KEY = 'yassinverse:selectedCar';
 

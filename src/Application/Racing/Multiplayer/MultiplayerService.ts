@@ -25,7 +25,12 @@ export type MultiplayerPlayerState = {
     driftIntensity: number;
     position: MultiplayerPosition | null;
     quaternion: MultiplayerQuaternion | null;
+    /** When this client last heard from the player, by the local clock. */
     lastSeenAt: string;
+    /** Sender's clock, only for ordering packets from the same player. */
+    telemetrySentAtMs: number;
+    /** Local clock; 0 until the first telemetry packet arrives. */
+    telemetryReceivedAtMs: number;
 };
 
 export type MultiplayerLapState = {
@@ -103,13 +108,16 @@ const LOBBY_CODE_LENGTH = 6;
 const LOBBY_CODE_REGEX = /^[A-Z0-9]{4,8}$/;
 const MAX_POSITION_ABS = 1000000;
 const JOIN_SUBSCRIBE_TIMEOUT_MS = 12000;
+const PEER_TIMEOUT_MS = 30000;
+// An older timestamp than this is a changed clock, not a late packet.
+const MAX_PACKET_REORDER_MS = 5000;
 
 export default class MultiplayerService {
     supabase: SupabaseClient | null;
     channel: RealtimeChannel | null;
     lobbyChannelPrefix: string;
     initialized: boolean;
-    initPromise: Promise<void> | null;
+    initPromise: Promise<boolean> | null;
     supported: boolean;
     mode: 'solo' | 'lobby';
     connecting: boolean;
@@ -122,6 +130,7 @@ export default class MultiplayerService {
     isHost: boolean;
     error: string | null;
     players: Map<string, MultiplayerPlayerState>;
+    presentSessionIds: Set<string>;
     laps: MultiplayerLapState[];
     listeners: Set<(state: MultiplayerState) => void>;
     lastTelemetrySentAt: number;
@@ -148,6 +157,7 @@ export default class MultiplayerService {
         this.isHost = false;
         this.error = null;
         this.players = new Map();
+        this.presentSessionIds = new Set();
         this.laps = [];
         this.listeners = new Set();
         this.lastTelemetrySentAt = -Infinity;
@@ -193,16 +203,12 @@ export default class MultiplayerService {
 
     async initialize() {
         if (this.initialized) return;
-        if (this.initPromise) {
-            await this.initPromise;
-            return;
-        }
-
-        this.initPromise = this.loadConfig();
-        await this.initPromise;
-        this.initialized = true;
+        this.initPromise ??= this.loadConfig();
+        this.initialized = await this.initPromise;
+        if (!this.initialized) this.initPromise = null;
     }
 
+    /** Resolves false when loading failed and should be tried again later. */
     async loadConfig() {
         try {
             const response = await fetch(CONFIG_URL, {
@@ -212,7 +218,7 @@ export default class MultiplayerService {
                 this.supported = false;
                 this.error = 'Multiplayer unavailable: missing config.';
                 this.emitState();
-                return;
+                return true;
             }
 
             const config = (await response.json()) as Partial<SupabaseConfig>;
@@ -220,7 +226,7 @@ export default class MultiplayerService {
                 this.supported = false;
                 this.error = 'Multiplayer unavailable: invalid Supabase keys.';
                 this.emitState();
-                return;
+                return true;
             }
 
             this.lobbyChannelPrefix =
@@ -240,10 +246,12 @@ export default class MultiplayerService {
             this.supported = true;
             this.error = null;
             this.emitState();
+            return true;
         } catch (error) {
             this.supported = false;
             this.error = 'Multiplayer unavailable: config load failed.';
             this.emitState();
+            return false;
         }
     }
 
@@ -251,9 +259,6 @@ export default class MultiplayerService {
         if (playerName) this.setLocalPlayerName(playerName);
         if (carId) this.setLocalCarId(carId);
         await this.leaveLobby();
-        this.mode = 'solo';
-        this.error = null;
-        this.emitState();
     }
 
     async createLobby(playerName: string, carId: string): Promise<LobbyJoinResult> {
@@ -309,16 +314,17 @@ export default class MultiplayerService {
         this.lobbyCode = null;
         this.isHost = false;
         this.players.clear();
+        this.presentSessionIds.clear();
         this.laps = [];
         this.lastTelemetrySentAt = -Infinity;
         this.lastTelemetrySignature = '';
         this.lastTelemetryHeartbeatAt = -Infinity;
         this.error = null;
-        if (this.channel && this.supabase) {
-            await this.teardownChannel(this.channel);
-        }
+        // Settle the state before awaiting, so a lobby joined meanwhile survives.
+        const channel = this.channel;
         this.channel = null;
         this.emitState();
+        if (channel) await this.teardownChannel(channel);
     }
 
     setLocalPlayerName(nextName: string) {
@@ -350,9 +356,21 @@ export default class MultiplayerService {
         let changed = false;
         this.players.forEach((player, key) => {
             if (player.sessionId === this.localSessionId) return;
-            const ageMs =
-                now - new Date(player.lastSeenAt || player.connectedAt).getTime();
-            if (ageMs > 30000) {
+            if (this.presentSessionIds.has(key)) {
+                // Still connected but silent, e.g. in the menu or a hidden tab.
+                if (
+                    player.position &&
+                    now - player.telemetryReceivedAtMs > PEER_TIMEOUT_MS
+                ) {
+                    player.position = null;
+                    player.quaternion = null;
+                    player.speedKph = 0;
+                    player.driftIntensity = 0;
+                    changed = true;
+                }
+                return;
+            }
+            if (now - Date.parse(player.lastSeenAt) > PEER_TIMEOUT_MS) {
                 this.players.delete(key);
                 changed = true;
             }
@@ -511,30 +529,63 @@ export default class MultiplayerService {
 
     async removeStaleChannelsByName(channelName: string) {
         if (!this.supabase?.getChannels) return;
+        const topic = `realtime:${channelName}`;
         const channels = this.supabase
             .getChannels()
-            .filter((channel) => channel.topic === channelName);
+            .filter((channel) => channel.topic === topic);
         for (const stale of channels) {
             await this.teardownChannel(stale);
         }
     }
 
     wireChannelEvents(channel: RealtimeChannel) {
+        const whenCurrent =
+            (handler: (payload: unknown) => void) =>
+            ({ payload }: { payload?: unknown }) => {
+                if (channel === this.channel) handler(payload);
+            };
+
         channel.on('presence', { event: 'sync' }, () => {
-            this.handlePresenceSync();
+            if (channel === this.channel) this.handlePresenceSync();
         });
+        channel.on(
+            'broadcast',
+            { event: 'profile' },
+            whenCurrent((payload) => this.handleRemoteProfile(payload))
+        );
+        channel.on(
+            'broadcast',
+            { event: 'telemetry' },
+            whenCurrent((payload) => this.handleRemoteTelemetry(payload))
+        );
+        channel.on(
+            'broadcast',
+            { event: 'lap_submitted' },
+            whenCurrent((payload) => this.handleRemoteLap(payload))
+        );
+    }
 
-        channel.on('broadcast', { event: 'profile' }, ({ payload }) => {
-            this.handleRemoteProfile(payload);
-        });
+    /** Status changes after the first subscribe: drops, rejoins and closes. */
+    handleChannelStatus(channel: RealtimeChannel, status: string) {
+        if (channel !== this.channel) return;
 
-        channel.on('broadcast', { event: 'telemetry' }, ({ payload }) => {
-            this.handleRemoteTelemetry(payload);
-        });
-
-        channel.on('broadcast', { event: 'lap_submitted' }, ({ payload }) => {
-            this.handleRemoteLap(payload);
-        });
+        if (status === 'SUBSCRIBED') {
+            if (this.connected) return;
+            this.connected = true;
+            this.error = null;
+            this.pushLocalPresenceUpdate();
+            this.emitState();
+            return;
+        }
+        if (status === 'CLOSED') {
+            void this.leaveLobby();
+            this.error = 'The lobby connection was closed.';
+            this.emitState();
+            return;
+        }
+        this.connected = false;
+        this.error = 'Lobby connection lost. Reconnecting...';
+        this.emitState();
     }
 
     subscribeChannel(channel: RealtimeChannel, timeoutMs: number) {
@@ -547,7 +598,10 @@ export default class MultiplayerService {
             }, timeoutMs);
 
             channel.subscribe((status) => {
-                if (settled) return;
+                if (settled) {
+                    this.handleChannelStatus(channel, status);
+                    return;
+                }
                 if (status === 'SUBSCRIBED') {
                     settled = true;
                     clearTimeout(timeout);
@@ -584,13 +638,7 @@ export default class MultiplayerService {
         }
 
         const joinRequestId = ++this.joinRequestCounter;
-        await this.leaveLobby(true);
-        if (joinRequestId !== this.joinRequestCounter) {
-            return {
-                ok: false,
-                error: 'Join request cancelled.',
-            };
-        }
+        void this.leaveLobby(true);
 
         this.mode = 'lobby';
         this.connecting = true;
@@ -631,40 +679,33 @@ export default class MultiplayerService {
             );
             if (subscribed) break;
 
-            await this.teardownChannel(channel);
             if (this.channel === channel) {
                 this.channel = null;
             }
+            await this.teardownChannel(channel);
             channel = null;
             this.localInstanceId = this.createRandomToken(12);
             await new Promise((resolve) => setTimeout(resolve, 250));
         }
 
-        if (!channel || !this.channel) {
+        if (joinRequestId !== this.joinRequestCounter) {
+            if (channel) await this.teardownChannel(channel);
+            return {
+                ok: false,
+                error: 'Join request cancelled.',
+            };
+        }
+
+        if (!channel) {
             this.mode = 'solo';
             this.connecting = false;
             this.connected = false;
             this.error =
                 'Could not connect to lobby right now. Please try again in a moment.';
-            if (this.channel && this.supabase) {
-                await this.teardownChannel(this.channel);
-            }
-            this.channel = null;
             this.emitState();
             return {
                 ok: false,
                 error: this.error,
-            };
-        }
-
-        if (joinRequestId !== this.joinRequestCounter) {
-            await this.teardownChannel(channel);
-            if (this.channel === channel) {
-                this.channel = null;
-            }
-            return {
-                ok: false,
-                error: 'Join request cancelled.',
             };
         }
 
@@ -685,6 +726,13 @@ export default class MultiplayerService {
             });
         } catch {
             // presence errors should not crash flow
+        }
+        if (joinRequestId !== this.joinRequestCounter) {
+            await this.teardownChannel(channel);
+            return {
+                ok: false,
+                error: 'Join request cancelled.',
+            };
         }
 
         this.connecting = false;
@@ -734,23 +782,14 @@ export default class MultiplayerService {
                     return;
                 }
 
-                this.players.set(sessionId, {
+                this.players.set(
                     sessionId,
-                    name,
-                    carId,
-                    connectedAt,
-                    isHost,
-                    speedKph: 0,
-                    lapProgress: 0,
-                    lapTimeMs: 0,
-                    driftIntensity: 0,
-                    position: null,
-                    quaternion: null,
-                    lastSeenAt: nowIso,
-                });
+                    this.createPlayer(sessionId, name, carId, connectedAt, isHost)
+                );
             });
         });
 
+        this.presentSessionIds = connectedSessionIds;
         Array.from(this.players.keys()).forEach((sessionId) => {
             if (!connectedSessionIds.has(sessionId)) {
                 this.players.delete(sessionId);
@@ -764,11 +803,11 @@ export default class MultiplayerService {
     handleRemoteProfile(payload: unknown) {
         if (!payload || typeof payload !== 'object') return;
         const parsed = payload as Partial<MultiplayerProfilePayload>;
-        const sessionId = this.sanitizeSessionId(parsed.session_id || '');
+        const sessionId = this.sanitizeSessionId(parsed.session_id);
         if (!sessionId) return;
         if (sessionId === this.localSessionId) return;
-        const name = this.sanitizePlayerName(parsed.name || '');
-        const carId = this.sanitizeCarId(parsed.car_id || '');
+        const name = this.sanitizePlayerName(parsed.name);
+        const carId = this.sanitizeCarId(parsed.car_id);
         const connectedAt =
             this.sanitizeIsoString(parsed.connected_at) || new Date().toISOString();
         const isHost = parsed.is_host === true;
@@ -781,20 +820,10 @@ export default class MultiplayerService {
             existing.connectedAt = connectedAt;
             existing.lastSeenAt = nowIso;
         } else {
-            this.players.set(sessionId, {
+            this.players.set(
                 sessionId,
-                name,
-                carId,
-                connectedAt,
-                isHost,
-                speedKph: 0,
-                lapProgress: 0,
-                lapTimeMs: 0,
-                driftIntensity: 0,
-                position: null,
-                quaternion: null,
-                lastSeenAt: nowIso,
-            });
+                this.createPlayer(sessionId, name, carId, connectedAt, isHost)
+            );
         }
         this.emitState();
     }
@@ -802,25 +831,27 @@ export default class MultiplayerService {
     handleRemoteTelemetry(payload: unknown) {
         if (!payload || typeof payload !== 'object') return;
         const parsed = payload as Partial<MultiplayerTelemetryPayload>;
-        const sessionId = this.sanitizeSessionId(parsed.session_id || '');
+        const sessionId = this.sanitizeSessionId(parsed.session_id);
         if (!sessionId) return;
         if (sessionId === this.localSessionId) return;
 
-        const nowIso = this.sanitizeIsoString(parsed.sent_at) || new Date().toISOString();
-        const player = this.players.get(sessionId) || {
-            sessionId,
-            name: this.sanitizePlayerName(parsed.name || ''),
-            carId: this.sanitizeCarId(parsed.car_id || ''),
-            connectedAt: nowIso,
-            isHost: false,
-            speedKph: 0,
-            lapProgress: 0,
-            lapTimeMs: 0,
-            driftIntensity: 0,
-            position: null,
-            quaternion: null,
-            lastSeenAt: nowIso,
-        };
+        const nowMs = Date.now();
+        const nowIso = new Date(nowMs).toISOString();
+        const player =
+            this.players.get(sessionId) ||
+            this.createPlayer(
+                sessionId,
+                this.sanitizePlayerName(parsed.name),
+                this.sanitizeCarId(parsed.car_id),
+                nowIso,
+                false
+            );
+
+        const sentAtMs = Date.parse(this.sanitizeIsoString(parsed.sent_at)) || nowMs;
+        const lateByMs = player.telemetrySentAtMs - sentAtMs;
+        if (lateByMs >= 0 && lateByMs < MAX_PACKET_REORDER_MS) return;
+        player.telemetrySentAtMs = sentAtMs;
+        player.telemetryReceivedAtMs = nowMs;
 
         player.name = this.sanitizePlayerName(parsed.name || player.name);
         player.carId = this.sanitizeCarId(parsed.car_id || player.carId);
@@ -842,18 +873,20 @@ export default class MultiplayerService {
     handleRemoteLap(payload: unknown) {
         if (!payload || typeof payload !== 'object') return;
         const parsed = payload as Partial<MultiplayerLapPayload>;
-        const sessionId = this.sanitizeSessionId(parsed.session_id || '');
+        const sessionId = this.sanitizeSessionId(parsed.session_id);
         if (!sessionId) return;
         if (sessionId === this.localSessionId) return;
+        const lapTimeMs = this.clampNumber(parsed.lap_time_ms, 0, 7200000);
+        if (lapTimeMs <= 0) return;
 
         const lap: MultiplayerLapState = {
             id:
-                String(parsed.id || '').slice(0, 80) ||
+                this.readStringField(parsed, 'id').slice(0, 80) ||
                 `${sessionId}-${Date.now()}`,
             sessionId,
-            name: this.sanitizePlayerName(parsed.name || ''),
-            lapTimeMs: this.clampNumber(parsed.lap_time_ms, 1, 7200000),
-            carId: this.sanitizeCarId(parsed.car_id || ''),
+            name: this.sanitizePlayerName(parsed.name),
+            lapTimeMs,
+            carId: this.sanitizeCarId(parsed.car_id),
             createdAt:
                 this.sanitizeIsoString(parsed.created_at) || new Date().toISOString(),
         };
@@ -889,6 +922,31 @@ export default class MultiplayerService {
         });
     }
 
+    createPlayer(
+        sessionId: string,
+        name: string,
+        carId: string,
+        connectedAt: string,
+        isHost: boolean
+    ): MultiplayerPlayerState {
+        return {
+            sessionId,
+            name,
+            carId,
+            connectedAt,
+            isHost,
+            speedKph: 0,
+            lapProgress: 0,
+            lapTimeMs: 0,
+            driftIntensity: 0,
+            position: null,
+            quaternion: null,
+            lastSeenAt: new Date().toISOString(),
+            telemetrySentAtMs: 0,
+            telemetryReceivedAtMs: 0,
+        };
+    }
+
     touchLocalPlayer() {
         const nowIso = new Date().toISOString();
         const existing = this.players.get(this.localSessionId);
@@ -900,20 +958,16 @@ export default class MultiplayerService {
             return;
         }
 
-        this.players.set(this.localSessionId, {
-            sessionId: this.localSessionId,
-            name: this.localPlayerName,
-            carId: this.localCarId,
-            connectedAt: nowIso,
-            isHost: this.isHost,
-            speedKph: 0,
-            lapProgress: 0,
-            lapTimeMs: 0,
-            driftIntensity: 0,
-            position: null,
-            quaternion: null,
-            lastSeenAt: nowIso,
-        });
+        this.players.set(
+            this.localSessionId,
+            this.createPlayer(
+                this.localSessionId,
+                this.localPlayerName,
+                this.localCarId,
+                nowIso,
+                this.isHost
+            )
+        );
     }
 
     emitTelemetryState() {
@@ -978,27 +1032,28 @@ export default class MultiplayerService {
         }
     }
 
-    sanitizePlayerName(name: string) {
-        const clean = String(name || '')
+    // Peers can send any JSON, so these accept only the expected primitive type.
+    sanitizePlayerName(name: unknown) {
+        const clean = (typeof name === 'string' ? name : '')
             .replace(/[^a-zA-Z0-9 _-]/g, '')
             .trim()
             .slice(0, MAX_NAME_LENGTH);
         return clean || 'Driver';
     }
 
-    sanitizeCarId(carId: string) {
-        return carOptionsById[carId] ? carId : defaultCarId;
+    sanitizeCarId(carId: unknown) {
+        return typeof carId === 'string' && carOptionsById[carId] ? carId : defaultCarId;
     }
 
-    sanitizeSessionId(sessionId: string) {
-        const clean = String(sessionId || '')
+    sanitizeSessionId(sessionId: unknown) {
+        const clean = (typeof sessionId === 'string' ? sessionId : '')
             .replace(/[^a-zA-Z0-9:_-]/g, '')
             .slice(0, 80);
-        return clean || '';
+        return clean;
     }
 
     sanitizeIsoString(value: unknown) {
-        const text = String(value || '').trim();
+        const text = typeof value === 'string' ? value.trim() : '';
         if (!text) return '';
         const time = Date.parse(text);
         if (!Number.isFinite(time)) return '';
@@ -1041,9 +1096,8 @@ export default class MultiplayerService {
     }
 
     clampNumber(value: unknown, min: number, max: number) {
-        const numeric = Number(value);
-        if (!Number.isFinite(numeric)) return min;
-        return Math.min(max, Math.max(min, numeric));
+        if (typeof value !== 'number' || !Number.isFinite(value)) return min;
+        return Math.min(max, Math.max(min, value));
     }
 
     roundTo(value: number, digits: number) {
@@ -1052,8 +1106,7 @@ export default class MultiplayerService {
     }
 
     readFiniteNumber(value: unknown) {
-        const numeric = Number(value);
-        return Number.isFinite(numeric) ? numeric : null;
+        return typeof value === 'number' && Number.isFinite(value) ? value : null;
     }
 
     sanitizePositionTuple(

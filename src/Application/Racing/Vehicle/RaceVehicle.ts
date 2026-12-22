@@ -268,6 +268,8 @@ export default class RaceVehicle {
     bodySize: THREE.Vector3;
     position: THREE.Vector3;
     velocity: THREE.Vector3;
+    /** Called whenever the car is put back on the start line. */
+    onResetToStart: (() => void) | null;
     surfaceNormal: THREE.Vector3;
     surfaceForward: THREE.Vector3;
     forward: THREE.Vector3;
@@ -368,6 +370,7 @@ export default class RaceVehicle {
         this.bodySize = new THREE.Vector3(4.7, 1.4, 2.1);
         this.position = new THREE.Vector3();
         this.velocity = new THREE.Vector3();
+        this.onResetToStart = null;
         this.surfaceNormal = new THREE.Vector3(0, 1, 0);
         this.surfaceForward = new THREE.Vector3(0, 0, 1);
         this.forward = new THREE.Vector3(0, 0, 1);
@@ -533,6 +536,19 @@ export default class RaceVehicle {
     }
 
     prepareModel(model: THREE.Group, carId: string) {
+        // The wheel helpers read the current car; prepare with this model's own.
+        const { currentCarId, currentTuning } = this;
+        this.currentCarId = carId;
+        this.currentTuning = (carOptionsById[carId] || carOptionsById[defaultCarId]).race;
+        try {
+            return this.prepareCurrentModel(model, carId);
+        } finally {
+            this.currentCarId = currentCarId;
+            this.currentTuning = currentTuning;
+        }
+    }
+
+    prepareCurrentModel(model: THREE.Group, carId: string) {
         this.cloneMaterials(model);
         this.applyMaterialTweaks(model, carId);
 
@@ -3179,6 +3195,7 @@ export default class RaceVehicle {
             this.wheelContactCount = 0;
             this.suspensionCompression = [0, 0, 0, 0];
             this.clearSafeStateHistory();
+            this.velocity.set(0, 0, 0);
             this.speedMps = 0;
             this.lateralSpeed = 0;
             this.driftAmount = 0;
@@ -3191,6 +3208,12 @@ export default class RaceVehicle {
             this.input.reset();
             this.resetWheelVisuals();
         }
+    }
+
+    /** Freezes the car but keeps its motion, unlike `setActive(false)`. */
+    setPaused(paused: boolean) {
+        this.active = !paused;
+        this.input.setEnabled(!paused);
     }
 
     resetToStart() {
@@ -3209,6 +3232,7 @@ export default class RaceVehicle {
 
         this.surfaceNormal.set(0, 1, 0);
         this.surfaceForward.copy(this.forward);
+        this.velocity.set(0, 0, 0);
         this.speedMps = 0;
         this.lateralSpeed = 0;
         this.driftAmount = 0;
@@ -3238,6 +3262,7 @@ export default class RaceVehicle {
         this.updateTransform(1);
         this.captureSafeCheckpoint(true);
         this.resetWheelVisuals();
+        this.onResetToStart?.();
     }
 
     captureSafeCheckpoint(force = false) {
