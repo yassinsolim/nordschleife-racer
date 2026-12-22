@@ -1,7 +1,8 @@
 import type { RealtimeChannel, SupabaseClient } from '@supabase/supabase-js';
 import LocalLeaderboard, { LeaderboardEntry } from './LocalLeaderboard';
 import { carOptionsById, defaultCarId } from '../../carOptions';
-import type { GhostLapReplay } from '../Ghost/GhostReplay';
+import type { GhostLapReplay, GhostSample } from '../Ghost/GhostReplay';
+import { isGhostSample } from '../Ghost/ghostSamples';
 
 type SupabaseConfig = {
     supabaseUrl: string;
@@ -14,6 +15,17 @@ const DEFAULT_TABLE = 'nordschleife_leaderboard';
 const DEFAULT_GHOST_REPLAY_TABLE = 'nordschleife_ghost_replays';
 const CONFIG_URL = '/config/racing.config.json';
 const GHOST_FALLBACK_STORAGE_KEY = 'yassinverse:nordschleife:leaderboard-ghosts:v1';
+const MAX_REPLAY_SAMPLES = 5000;
+const MAX_GHOST_STORAGE_CHARS = 3_000_000;
+
+const limitSamples = (samples: GhostSample[]) => {
+    if (samples.length <= MAX_REPLAY_SAMPLES) return samples;
+    const stride = (samples.length - 1) / (MAX_REPLAY_SAMPLES - 1);
+    return Array.from(
+        { length: MAX_REPLAY_SAMPLES },
+        (_, index) => samples[Math.round(index * stride)]
+    );
+};
 
 type RemoteLeaderboardRow = {
     id: string;
@@ -37,7 +49,7 @@ export default class LeaderboardService {
     tableName: string;
     ghostReplayTableName: string;
     initialized: boolean;
-    initPromise: Promise<void> | null;
+    initPromise: Promise<boolean> | null;
     missingConfigLogged: boolean;
     listeners: Set<() => void>;
     tableChangesChannel: RealtimeChannel | null;
@@ -61,16 +73,12 @@ export default class LeaderboardService {
 
     async initialize() {
         if (this.initialized) return;
-        if (this.initPromise) {
-            await this.initPromise;
-            return;
-        }
-
-        this.initPromise = this.loadSupabaseConfig();
-        await this.initPromise;
-        this.initialized = true;
+        this.initPromise ??= this.loadSupabaseConfig();
+        this.initialized = await this.initPromise;
+        if (!this.initialized) this.initPromise = null;
     }
 
+    /** Resolves false when loading failed and should be tried again later. */
     async loadSupabaseConfig() {
         try {
             const response = await fetch(CONFIG_URL, {
@@ -79,14 +87,14 @@ export default class LeaderboardService {
 
             if (!response.ok) {
                 this.logConfigFallback();
-                return;
+                return true;
             }
 
             const config = (await response.json()) as Partial<SupabaseConfig>;
 
             if (!config.supabaseUrl || !config.supabaseAnonKey) {
                 this.logConfigFallback();
-                return;
+                return true;
             }
 
             this.tableName = config.leaderboardTable || DEFAULT_TABLE;
@@ -104,8 +112,10 @@ export default class LeaderboardService {
                 }
             );
             this.subscribeToTableChanges();
+            return true;
         } catch (error) {
             this.logConfigFallback();
+            return false;
         }
     }
 
@@ -347,27 +357,26 @@ export default class LeaderboardService {
             replay.lapTimeMs || fallbackLapTimeMs
         );
 
-        const safeSamples = replay.samples
-            .slice(0, 5000)
-            .map((sample) => {
-                const qx = this.clampNumber(sample?.qx, -1, 1);
-                const qy = this.clampNumber(sample?.qy, -1, 1);
-                const qz = this.clampNumber(sample?.qz, -1, 1);
-                const qw = this.clampNumber(sample?.qw, -1, 1);
+        const safeSamples = limitSamples(replay.samples.filter(isGhostSample)).map(
+            (sample) => {
+                const qx = this.clampNumber(sample.qx, -1, 1);
+                const qy = this.clampNumber(sample.qy, -1, 1);
+                const qz = this.clampNumber(sample.qz, -1, 1);
+                const qw = this.clampNumber(sample.qw, -1, 1);
                 const qLen = Math.hypot(qx, qy, qz, qw);
                 const invLen = qLen > 1e-6 ? 1 / qLen : 1;
                 return {
-                    t: this.clampNumber(sample?.t, 0, 7_200_000),
-                    x: this.clampNumber(sample?.x, -500_000, 500_000),
-                    y: this.clampNumber(sample?.y, -500_000, 500_000),
-                    z: this.clampNumber(sample?.z, -500_000, 500_000),
+                    t: this.clampNumber(sample.t, 0, 7_200_000),
+                    x: this.clampNumber(sample.x, -500_000, 500_000),
+                    y: this.clampNumber(sample.y, -500_000, 500_000),
+                    z: this.clampNumber(sample.z, -500_000, 500_000),
                     qx: qLen > 1e-6 ? qx * invLen : 0,
                     qy: qLen > 1e-6 ? qy * invLen : 0,
                     qz: qLen > 1e-6 ? qz * invLen : 0,
                     qw: qLen > 1e-6 ? qw * invLen : 1,
                 };
-            })
-            .filter((sample) => Number.isFinite(sample.t));
+            }
+        );
 
         if (safeSamples.length < 8) return null;
         safeSamples.sort((a, b) => a.t - b.t);
@@ -436,6 +445,7 @@ export default class LeaderboardService {
         const message = String((error as { message?: unknown }).message || '');
         return (
             code === '42P01' ||
+            code === 'PGRST205' ||
             message.toLowerCase().includes('relation') ||
             message.toLowerCase().includes('does not exist')
         );
@@ -474,17 +484,25 @@ export default class LeaderboardService {
 
     persistGhostFallbackCache() {
         if (typeof window === 'undefined') return;
-        try {
-            const serialized: Record<string, GhostLapReplay> = {};
-            this.ghostReplayCache.forEach((replay, lapId) => {
-                serialized[lapId] = this.cloneGhostReplay(replay);
-            });
-            window.localStorage.setItem(
-                GHOST_FALLBACK_STORAGE_KEY,
-                JSON.stringify(serialized)
-            );
-        } catch {
-            return;
+        // Newest first, so a small storage quota costs the oldest replays.
+        const entries: string[] = [];
+        let totalChars = 0;
+        for (const [lapId, replay] of [...this.ghostReplayCache].reverse()) {
+            const entry = `${JSON.stringify(lapId)}:${JSON.stringify(replay)}`;
+            totalChars += entry.length;
+            if (totalChars > MAX_GHOST_STORAGE_CHARS) break;
+            entries.unshift(entry);
+        }
+        while (entries.length > 0) {
+            try {
+                window.localStorage.setItem(
+                    GHOST_FALLBACK_STORAGE_KEY,
+                    `{${entries.join(',')}}`
+                );
+                return;
+            } catch {
+                entries.shift();
+            }
         }
     }
 

@@ -3,6 +3,7 @@ import UIEventBus from '../../UI/EventBus';
 // User-mandated race mapping: D steers left, A steers right.
 const STEER_VALUE_FROM_KEY_D = -1;
 const STEER_VALUE_FROM_KEY_A = 1;
+const INPUT_RESPONSE_PER_SECOND = 8.6;
 
 type DrivingInputState = {
     throttle: number;
@@ -134,7 +135,7 @@ export default class DrivingInput {
     }
 
     update(deltaSeconds: number) {
-        const smoothing = Math.min(1, Math.max(0.08, deltaSeconds * 8));
+        const smoothing = 1 - Math.exp(-INPUT_RESPONSE_PER_SECOND * deltaSeconds);
         const targetThrottle =
             this.keyState.KeyW || this.touchState.throttle ? 1 : 0;
         const targetBrake = this.keyState.KeyS || this.touchState.brake ? 1 : 0;

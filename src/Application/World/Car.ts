@@ -44,6 +44,8 @@ export default class Car {
     resources: Resources;
     camera: THREE.PerspectiveCamera;
     raycaster: THREE.Raycaster;
+    /** Always in the scene, so hiding it also hides models that load later. */
+    root: THREE.Group;
     model: THREE.Group | null;
     currentCarId: string;
     cachedModels: Map<string, THREE.Group>;
@@ -56,6 +58,8 @@ export default class Car {
         this.resources = this.application.resources;
         this.camera = this.application.camera.instance;
         this.raycaster = new THREE.Raycaster();
+        this.root = new THREE.Group();
+        this.scene.add(this.root);
         this.model = null;
         this.currentCarId = getStoredCarId();
         this.cachedModels = new Map();
@@ -89,11 +93,11 @@ export default class Car {
 
     swapCar(car: THREE.Group) {
         if (this.model && this.model !== car) {
-            this.scene.remove(this.model);
+            this.root.remove(this.model);
         }
 
         this.model = car;
-        this.scene.add(car);
+        this.root.add(car);
     }
 
     swapCarIfCurrent(carId: string, car: THREE.Group) {
@@ -585,7 +589,7 @@ export default class Car {
     setupInteraction() {
         const canvas = this.application.renderer.instance.domElement;
         window.addEventListener('mousedown', (event) => {
-            if (event.button !== 0 || !this.model) return;
+            if (event.button !== 0 || !this.model || !this.root.visible) return;
             const rect = canvas.getBoundingClientRect();
             const pointer = new THREE.Vector2(
                 ((event.clientX - rect.left) / rect.width) * 2 - 1,

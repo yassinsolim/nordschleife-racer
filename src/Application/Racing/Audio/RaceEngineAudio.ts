@@ -207,7 +207,7 @@ export default class RaceEngineAudio {
             (payload: { volume?: number } | undefined) => {
                 const volume = payload?.volume;
                 this.masterVolume =
-                    typeof volume === 'number'
+                    typeof volume === 'number' && Number.isFinite(volume)
                         ? Math.min(1, Math.max(0, volume))
                         : this.masterVolume;
                 this.applyMasterMix();

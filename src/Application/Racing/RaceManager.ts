@@ -3,6 +3,7 @@ import Application from '../Application';
 import UIEventBus from '../UI/EventBus';
 import NordschleifeTrack from './Track/NordschleifeTrack';
 import RaceVehicle, { type WheelVisualMeta } from './Vehicle/RaceVehicle';
+import { cloneCarModel } from './Vehicle/cloneCarModel';
 import RaceChaseCamera from './Camera/RaceChaseCamera';
 import LapTimer from './Lap/LapTimer';
 import LocalLeaderboard, { type LeaderboardEntry } from './Leaderboard/LocalLeaderboard';
@@ -26,6 +27,9 @@ type MultiplayerActionPayload = {
 };
 
 const MAX_VEHICLE_SUBSTEP_SECONDS = 1 / 60;
+// Below this, a leftover is floating-point error and not frame time.
+const MIN_VEHICLE_SUBSTEP_SECONDS = 1e-6;
+const REMOTE_TELEMETRY_STALE_MS = 1000;
 const MAX_FRAME_DELTA_SECONDS = 0.05;
 const MAX_PHYSICS_STEPS_PER_FRAME = 4;
 
@@ -69,6 +73,8 @@ export default class RaceManager {
     vehicle: RaceVehicle;
     chaseCamera: RaceChaseCamera;
     paused: boolean;
+    pausedAtMs: number;
+    pausedDurationMs: number;
     lapTimer: LapTimer;
     localLeaderboard: LocalLeaderboard;
     leaderboardService: LeaderboardService;
@@ -119,6 +125,8 @@ export default class RaceManager {
         this.active = false;
         this.initialized = false;
         this.paused = false;
+        this.pausedAtMs = 0;
+        this.pausedDurationMs = 0;
 
         this.raceRoot = new THREE.Group();
         this.raceRoot.name = 'race-mode-root';
@@ -128,6 +136,9 @@ export default class RaceManager {
 
         this.track = new NordschleifeTrack(this.raceRoot);
         this.vehicle = new RaceVehicle(this.raceRoot, this.track);
+        this.vehicle.onResetToStart = () => {
+            if (this.active) this.restartLap();
+        };
         this.chaseCamera = new RaceChaseCamera(this.vehicle);
         this.lapTimer = new LapTimer(this.track.getCurve());
         this.localLeaderboard = new LocalLeaderboard();
@@ -212,7 +223,6 @@ export default class RaceManager {
         UIEventBus.on('race:resetVehicle', () => {
             if (!this.active) return;
             this.vehicle.resetToStart();
-            this.physicsAccumulator = 0;
             UIEventBus.dispatch('race:inputReset', { source: 'resetVehicle' });
         });
 
@@ -345,27 +355,19 @@ export default class RaceManager {
         this.initialized = true;
         this.active = true;
         this.paused = false;
+        this.pausedDurationMs = 0;
         this.setLobbyObjectsVisible(false);
         this.scene.background = new THREE.Color(0x0b0f14);
         this.scene.fog = new THREE.Fog(0x0b0f14, 380, 8800);
         this.raceRoot.visible = true;
         this.vehicle.resetToStart();
-        this.physicsAccumulator = 0;
         this.lastPhysicsStepTimeMs = 0;
         this.vehicle.setActive(true);
         this.chaseCamera.setActive(true);
         this.chaseCamera.setPaused(false);
-        this.lapTimer.reset();
-        const nowMs = this.application.time.elapsed;
-        const telemetry = this.vehicle.getTelemetry();
-        const lapStart = this.lapTimer.startLap(nowMs, telemetry.position);
-        this.currentLapTimeMs = lapStart.lapTimeMs;
-        this.lapRunning = lapStart.lapRunning;
-        this.lapProgress = lapStart.progress;
         this.pendingLapTimeMs = 0;
         this.lapSubmitInFlight = false;
         this.ghostReplay.setActive(this.ghostPlaybackEnabled);
-        this.ghostReplay.startLap(nowMs);
         this.remoteSmoke.setActive(true);
 
         UIEventBus.dispatch('freeCamToggle', false);
@@ -376,6 +378,23 @@ export default class RaceManager {
         this.refreshLeaderboard();
         this.engineAudio.setRaceActive(true);
         this.engineAudio.setPaused(false);
+    }
+
+    /** Application time without the time spent paused; the clock for laps and ghosts. */
+    getRaceTimeMs() {
+        const nowMs = this.paused ? this.pausedAtMs : this.application.time.elapsed;
+        return nowMs - this.pausedDurationMs;
+    }
+
+    restartLap() {
+        const nowMs = this.getRaceTimeMs();
+        const lapStart = this.lapTimer.startLap(nowMs, this.vehicle.getTelemetry().position);
+        this.currentLapTimeMs = lapStart.lapTimeMs;
+        this.lapRunning = lapStart.lapRunning;
+        this.lapProgress = lapStart.progress;
+        this.ghostReplay.startLap(nowMs);
+        this.physicsAccumulator = 0;
+        this.chaseCamera.snapToVehicle();
     }
 
     exitRaceMode() {
@@ -454,8 +473,11 @@ export default class RaceManager {
     }
 
     setPaused(paused: boolean) {
+        const { elapsed } = this.application.time;
+        if (paused && !this.paused) this.pausedAtMs = elapsed;
+        if (!paused && this.paused) this.pausedDurationMs += elapsed - this.pausedAtMs;
         this.paused = paused;
-        this.vehicle.setActive(!paused);
+        this.vehicle.setPaused(paused);
         this.chaseCamera.setPaused(paused);
         this.physicsAccumulator = 0;
         this.engineAudio.setPaused(paused);
@@ -477,6 +499,7 @@ export default class RaceManager {
     }
 
     async syncTopLeaderboardGhost(entries: LeaderboardEntry[]) {
+        const requestId = ++this.topLeaderboardGhostRequestSerial;
         const topEntry = entries[0];
         if (!this.ghostPlaybackEnabled) {
             this.topLeaderboardGhostLapId = null;
@@ -493,7 +516,6 @@ export default class RaceManager {
             return;
         }
 
-        const requestId = ++this.topLeaderboardGhostRequestSerial;
         const replay = await this.leaderboardService.getGhostReplayForLap(
             topEntry.id,
             topEntry.carId,
@@ -650,24 +672,15 @@ export default class RaceManager {
             return null;
         }
 
-        const originalWheelRig = preparedModel.userData.raceWheelRig;
-        if (originalWheelRig) {
-            delete preparedModel.userData.raceWheelRig;
-        }
-
         let model: THREE.Group | null = null;
         try {
-            model = preparedModel.clone(true) as THREE.Group;
+            model = cloneCarModel(preparedModel);
         } catch (error) {
             console.warn(
                 `[RaceManager] Failed to clone remote car model for ${player.carId}`,
                 error
             );
             return null;
-        } finally {
-            if (originalWheelRig) {
-                preparedModel.userData.raceWheelRig = originalWheelRig;
-            }
         }
         if (!model) return null;
 
@@ -871,7 +884,7 @@ export default class RaceManager {
 
         visual.targetPosition.copy(this.tmpRemotePosition);
         visual.targetQuaternion.copy(this.tmpRemoteQuaternion);
-        const telemetryAgeMs = Math.max(0, Date.now() - Date.parse(player.lastSeenAt || ''));
+        const telemetryAgeMs = Math.max(0, Date.now() - player.telemetryReceivedAtMs);
         const extrapolationSeconds = THREE.MathUtils.clamp(
             telemetryAgeMs / 1000,
             0,
@@ -904,25 +917,22 @@ export default class RaceManager {
                 visual.root.quaternion.slerp(visual.targetQuaternion, alpha);
             }
         }
-        const speedMps = player.speedKph / 3.6;
+        const speedMps =
+            telemetryAgeMs > REMOTE_TELEMETRY_STALE_MS ? 0 : player.speedKph / 3.6;
         this.updateRemoteWheelVisuals(visual, speedMps, deltaSeconds);
         this.updateRemoteDriftSmoke(visual, player, speedMps, deltaSeconds);
     }
 
     updateRemoteVehicles(deltaSeconds: number) {
-        const multiplayerState = this.multiplayer.getState();
-        if (
-            multiplayerState.mode !== 'lobby' ||
-            !multiplayerState.connected ||
-            !this.active
-        ) {
+        const { mode, connected, players, localSessionId } = this.multiplayer;
+        if (mode !== 'lobby' || !connected || !this.active) {
             this.clearRemoteVehicles();
             return;
         }
 
         this.remoteSessionScratch.clear();
-        multiplayerState.players.forEach((player) => {
-            if (player.sessionId === multiplayerState.localSessionId) return;
+        players.forEach((player) => {
+            if (player.sessionId === localSessionId) return;
             if (!player.position || !player.quaternion) return;
 
             this.remoteSessionScratch.add(player.sessionId);
@@ -948,6 +958,7 @@ export default class RaceManager {
         }
 
         const nowMs = this.application.time.elapsed;
+        const raceTimeMs = this.getRaceTimeMs();
         const delta = Math.min(
             MAX_FRAME_DELTA_SECONDS,
             Math.max(0, this.application.time.delta / 1000)
@@ -959,7 +970,7 @@ export default class RaceManager {
             const physicsStart =
                 typeof performance !== 'undefined' ? performance.now() : Date.now();
             while (
-                remainingVehicleDelta > 0 &&
+                remainingVehicleDelta > MIN_VEHICLE_SUBSTEP_SECONDS &&
                 physicsSteps < MAX_PHYSICS_STEPS_PER_FRAME
             ) {
                 const step = Math.min(
@@ -989,8 +1000,10 @@ export default class RaceManager {
                 },
                 delta
             );
+            // Before the lap timer, so ghost time stays equal to lap time.
+            this.ghostReplay.update(Math.max(0, this.application.time.delta) / 1000);
             const lapUpdate = this.lapTimer.update(
-                nowMs,
+                raceTimeMs,
                 telemetry.position,
                 telemetry.speedMps,
                 telemetry.forward
@@ -1010,11 +1023,11 @@ export default class RaceManager {
             });
 
             if (!lapWasRunning && lapUpdate.lapRunning) {
-                this.ghostReplay.startLap(nowMs);
+                this.ghostReplay.startLap(raceTimeMs);
             }
 
             if (lapUpdate.lapRunning) {
-                this.ghostReplay.capture(nowMs, {
+                this.ghostReplay.capture(raceTimeMs, {
                     position: telemetry.position,
                     quaternion: telemetry.quaternion,
                     carId: telemetry.carId,
@@ -1026,6 +1039,8 @@ export default class RaceManager {
                     Boolean(lapUpdate.validLap),
                     lapUpdate.completedLapTimeMs
                 );
+                // The same crossing starts the next lap.
+                this.ghostReplay.startLap(raceTimeMs);
             }
 
             if (lapUpdate.completedLapTimeMs && lapUpdate.validLap) {
@@ -1054,7 +1069,6 @@ export default class RaceManager {
             );
         }
         this.track.update();
-        this.ghostReplay.update(delta);
         this.chaseCamera.update(delta);
 
         if (nowMs - this.lastHudDispatchMs > 75) {

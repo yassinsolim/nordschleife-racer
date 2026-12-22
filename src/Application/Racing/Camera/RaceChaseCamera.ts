@@ -35,6 +35,7 @@ export default class RaceChaseCamera {
     defaultNear: number;
     defaultFar: number;
     shakeTime: number;
+    snapPending: boolean;
     tmpUp: THREE.Vector3;
     tmpForward: THREE.Vector3;
     tmpSide: THREE.Vector3;
@@ -65,6 +66,7 @@ export default class RaceChaseCamera {
         this.defaultNear = this.application.camera.instance.near;
         this.defaultFar = this.application.camera.instance.far;
         this.shakeTime = 0;
+        this.snapPending = true;
 
         this.tmpUp = new THREE.Vector3();
         this.tmpForward = new THREE.Vector3();
@@ -255,9 +257,15 @@ export default class RaceChaseCamera {
         this.pointerLockPendingTimeoutId = null;
     }
 
+    /** Makes the next update jump to the car instead of flying to it. */
+    snapToVehicle() {
+        this.snapPending = true;
+    }
+
     setActive(active: boolean) {
         this.active = active;
         if (active) {
+            this.snapToVehicle();
             this.shakeTime = 0;
             this.application.camera.instance.near = RACE_CAMERA_NEAR;
             this.application.camera.instance.far = RACE_CAMERA_FAR;
@@ -357,7 +365,10 @@ export default class RaceChaseCamera {
             );
         }
 
-        const smoothFactor = THREE.MathUtils.clamp(deltaSeconds * 8, 0, 1);
+        const smoothFactor = this.snapPending
+            ? 1
+            : THREE.MathUtils.clamp(deltaSeconds * 8, 0, 1);
+        this.snapPending = false;
         this.smoothPosition.lerp(targetPosition, smoothFactor);
         this.smoothLookAt.lerp(targetLookAt, smoothFactor);
 

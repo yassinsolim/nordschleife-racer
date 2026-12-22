@@ -124,6 +124,9 @@ Start from the site: **Play Solo** for time attack, **Create Lobby** to host mul
 
 ## Testing & tooling
 
+- `npm run typecheck`, `npm test` and `npm run build` check the engine without the host site, a browser or a GPU. They need Node 22.15 or newer.
+  - `test/` holds fast unit tests for lap timing, input, ghosts, the leaderboard, multiplayer and the race loop. `test/host` has small stand-ins for the host-site modules, and `types/host` has their type declarations.
+  - `npm run build` compiles `src` to `dist`. The output still imports the host-site modules, so it does not run on its own.
 - `scripts/run-regression-validation.js` — a **Playwright** harness that launches the live race and asserts physics/behavior (grounding, lap validity, recovery) against regressions.
 - `scripts/game-audit.mjs` — automated game-state audit.
 - `scripts/security-check.mjs` — security checks against the deployed site.

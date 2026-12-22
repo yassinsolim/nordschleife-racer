@@ -1,12 +1,14 @@
 import * as THREE from 'three';
 import { carOptionsById, defaultCarId } from '../../carOptions';
 import Application from '../../Application';
+import { cloneCarModel } from '../Vehicle/cloneCarModel';
+import { isGhostSample } from './ghostSamples';
 
 const STORAGE_KEY = 'yassinverse:nordschleife:ghost:v1';
 const SAMPLE_INTERVAL_MS = 45;
 const GHOST_OPACITY = 0.38;
 
-type GhostSample = {
+export type GhostSample = {
     t: number;
     x: number;
     y: number;
@@ -37,6 +39,14 @@ type GhostTelemetry = {
 
 type PreparedGhostModelProvider = (carId: string) => THREE.Group | null;
 
+const isPlayable = (samples: unknown): samples is GhostSample[] =>
+    Array.isArray(samples) &&
+    samples.length > 1 &&
+    samples.every(
+        (sample, index) =>
+            isGhostSample(sample) && (index === 0 || sample.t >= samples[index - 1].t)
+    );
+
 export default class GhostReplay {
     root: THREE.Group;
     ghostMesh: THREE.Object3D;
@@ -50,13 +60,19 @@ export default class GhostReplay {
     recording: boolean;
     active: boolean;
     lapStartMs: number;
+    /** Time since the lap started; wrapped to the replay length when sampled. */
     playbackTimeMs: number;
     playbackDurationMs: number;
     bestLapTimeMs: number;
+    /** Car of the saved best lap. */
     carId: string;
+    /** Car being driven in the lap that is recording. */
+    recordingCarId: string;
     lastSampleAtMs: number;
     externalReplay: GhostLapReplay | null;
     lastCompletedLapReplay: GhostLapReplay | null;
+    startQuaternion: THREE.Quaternion;
+    endQuaternion: THREE.Quaternion;
 
     constructor(
         parent: THREE.Object3D,
@@ -91,9 +107,12 @@ export default class GhostReplay {
         this.playbackDurationMs = 0;
         this.bestLapTimeMs = 0;
         this.carId = 'unknown';
+        this.recordingCarId = 'unknown';
         this.lastSampleAtMs = -Infinity;
         this.externalReplay = null;
         this.lastCompletedLapReplay = null;
+        this.startQuaternion = new THREE.Quaternion();
+        this.endQuaternion = new THREE.Quaternion();
 
         this.load();
     }
@@ -101,9 +120,8 @@ export default class GhostReplay {
     setActive(active: boolean) {
         this.active = active;
         this.root.visible = active && this.getActivePlaybackSamples().length > 1;
-        if (!active) {
-            this.recording = false;
-            this.playbackTimeMs = 0;
+        if (active && !this.externalReplay && this.playbackSamples.length > 1) {
+            this.setGhostCar(this.carId);
         }
     }
 
@@ -112,6 +130,7 @@ export default class GhostReplay {
         this.recordingSamples = [];
         this.lapStartMs = nowMs;
         this.lastSampleAtMs = -Infinity;
+        this.playbackTimeMs = 0;
     }
 
     cancelLap() {
@@ -122,10 +141,6 @@ export default class GhostReplay {
     capture(nowMs: number, telemetry: GhostTelemetry) {
         if (!this.recording) return;
         if (nowMs - this.lastSampleAtMs < SAMPLE_INTERVAL_MS) return;
-
-        if (!this.externalReplay && telemetry.carId && telemetry.carId !== this.carId) {
-            this.setGhostCar(telemetry.carId);
-        }
 
         this.lastSampleAtMs = nowMs;
         const t = nowMs - this.lapStartMs;
@@ -140,7 +155,7 @@ export default class GhostReplay {
             qw: telemetry.quaternion.w,
         };
         this.recordingSamples.push(sample);
-        this.carId = telemetry.carId;
+        this.recordingCarId = telemetry.carId;
     }
 
     completeLap(valid: boolean, lapTimeMs: number) {
@@ -150,7 +165,7 @@ export default class GhostReplay {
         if (valid && this.recordingSamples.length >= 8) {
             this.lastCompletedLapReplay = {
                 lapTimeMs,
-                carId: this.carId,
+                carId: this.recordingCarId,
                 samples: this.recordingSamples.map((sample) => ({ ...sample })),
             };
         } else {
@@ -169,10 +184,10 @@ export default class GhostReplay {
         }
 
         this.bestLapTimeMs = lapTimeMs;
+        this.carId = this.recordingCarId;
         this.playbackSamples = [...this.recordingSamples];
         this.playbackDurationMs =
             this.playbackSamples[this.playbackSamples.length - 1]?.t || lapTimeMs;
-        this.playbackTimeMs = 0;
         this.recordingSamples = [];
         if (!this.externalReplay) {
             this.root.visible = this.active;
@@ -201,8 +216,8 @@ export default class GhostReplay {
             const raw = window.localStorage.getItem(STORAGE_KEY);
             if (!raw) return;
             const parsed = JSON.parse(raw) as GhostStoragePayload;
-            if (!Array.isArray(parsed.samples) || !parsed.samples.length) return;
-            this.bestLapTimeMs = parsed.bestLapTimeMs || 0;
+            if (!isPlayable(parsed?.samples)) return;
+            this.bestLapTimeMs = Number(parsed.bestLapTimeMs) || 0;
             this.playbackSamples = parsed.samples;
             this.playbackDurationMs =
                 this.playbackSamples[this.playbackSamples.length - 1]?.t || 0;
@@ -222,7 +237,6 @@ export default class GhostReplay {
                 this.setGhostCar(this.carId);
             }
             this.root.visible = this.active && this.getActivePlaybackSamples().length > 1;
-            this.playbackTimeMs = 0;
             return;
         }
 
@@ -233,7 +247,6 @@ export default class GhostReplay {
         };
         this.setGhostCar(this.externalReplay.carId || this.carId);
         this.root.visible = this.active;
-        this.playbackTimeMs = 0;
     }
 
     getLastCompletedLapReplay(expectedLapTimeMs?: number) {
@@ -241,7 +254,8 @@ export default class GhostReplay {
         if (
             Number.isFinite(expectedLapTimeMs) &&
             expectedLapTimeMs &&
-            this.lastCompletedLapReplay.lapTimeMs !== Math.floor(expectedLapTimeMs)
+            Math.floor(this.lastCompletedLapReplay.lapTimeMs) !==
+                Math.floor(expectedLapTimeMs)
         ) {
             return null;
         }
@@ -264,15 +278,15 @@ export default class GhostReplay {
     }
 
     update(deltaSeconds: number) {
+        // Runs without a replay too, so one that loads mid-lap is in sync.
+        this.playbackTimeMs += deltaSeconds * 1000;
+
         const samples = this.getActivePlaybackSamples();
         const durationMs = this.getActivePlaybackDurationMs();
         if (!this.active || samples.length < 2) return;
         if (!durationMs) return;
 
-        this.playbackTimeMs =
-            (this.playbackTimeMs + deltaSeconds * 1000) % durationMs;
-
-        const sample = this.sampleAt(this.playbackTimeMs, samples);
+        const sample = this.sampleAt(this.playbackTimeMs % durationMs, samples);
         if (!sample) return;
 
         this.ghostMesh.position.set(sample.x, sample.y, sample.z);
@@ -321,7 +335,7 @@ export default class GhostReplay {
 
         let nextGhost: THREE.Object3D = this.buildFallbackGhostMesh();
         if (scene) {
-            const clone = scene.clone(true);
+            const clone = cloneCarModel(scene);
             clone.name = 'race-ghost-car';
 
             if (!preparedModel) {
@@ -361,21 +375,23 @@ export default class GhostReplay {
     sampleAt(timeMs: number, samples: GhostSample[]) {
         if (samples.length < 2) return null;
 
-        let i = 0;
-        for (; i < samples.length - 1; i++) {
-            if (samples[i + 1].t >= timeMs) break;
+        // First sample at or after timeMs, never the very first one.
+        let low = 1;
+        let high = samples.length - 1;
+        while (low < high) {
+            const middle = (low + high) >> 1;
+            if (samples[middle].t >= timeMs) high = middle;
+            else low = middle + 1;
         }
 
-        const a = samples[i];
-        const b = samples[Math.min(i + 1, samples.length - 1)];
-
-        if (!a || !b) return null;
+        const a = samples[low - 1];
+        const b = samples[low];
         if (a.t === b.t) return a;
 
-        const alpha = (timeMs - a.t) / (b.t - a.t);
-        const qA = new THREE.Quaternion(a.qx, a.qy, a.qz, a.qw);
-        const qB = new THREE.Quaternion(b.qx, b.qy, b.qz, b.qw);
-        const q = new THREE.Quaternion().slerpQuaternions(qA, qB, alpha);
+        const alpha = THREE.MathUtils.clamp((timeMs - a.t) / (b.t - a.t), 0, 1);
+        const q = this.startQuaternion
+            .set(a.qx, a.qy, a.qz, a.qw)
+            .slerp(this.endQuaternion.set(b.qx, b.qy, b.qz, b.qw), alpha);
 
         return {
             x: THREE.MathUtils.lerp(a.x, b.x, alpha),
