@@ -1,149 +1,112 @@
 # Nordschleife Racer
 
-A browser-based arcade-sim racing game built from scratch in **TypeScript + Three.js** — a full lap of the Nürburgring Nordschleife with custom vehicle physics, real-time multiplayer lobbies, ghost replays, and a global leaderboard.
+A browser racing game in **TypeScript + Three.js**: full laps of the Nürburgring Nordschleife and a floodlit drift park, 22 cars with their own physics, a day/night cycle, a tuning garage, real-time multiplayer, ghost replays and a global leaderboard.
 
-> **▶ Play it live: [yassin.app](https://yassin.app)** — open the site, then **Play Solo** to time-attack, or **Create Lobby** to race others in real time.
+![Graphite Mercedes-AMG C43 Coupe on the Nordschleife at sunset](static/images/og-image.jpg)
 
-This repository is the **engine source** behind that game. It is the original racing code I wrote on top of my personal site — the physics, netcode, audio, track, and game systems are all mine. (See [About this repository](#about-this-repository) for scope and [Credits & licensing](#credits--licensing) for the third-party car meshes.)
+| Night on the Ring | The garage |
+|---|---|
+| ![The C43 at night with its headlights on](static/images/preview-night.jpg) | ![The C43 in the tuning garage](static/images/preview-garage.jpg) |
 
----
-
-## At a glance
-
-- **~12,700 lines** of original TypeScript across a modular engine (a ~4,900-line vehicle physics core alone).
-- **Custom vehicle physics**: raycast suspension, per-wheel ground probing, a speed-scaled drift model, airborne handling, and automatic fall/upside-down recovery.
-- **Real per-car simulation**: 9 cars, each tuned to real-world drivetrain, gearing, mass, and top-speed data — an RWD M3 and an AWD AMG One feel genuinely different.
-- **Real-time multiplayer** over Supabase Realtime (presence + broadcast) with live opponent cars.
-- **Procedurally generated** Nordschleife track geometry and **procedurally synthesized** engine audio (no third-party track or audio samples).
-- **Ghost replays** and a **global leaderboard** (Postgres with row-level security), with graceful solo/offline fallback.
-- **Tested**: a Playwright regression harness drives the live game to validate physics behavior.
+The game is developed inside my portfolio site, [yassin.app](https://yassin.app). This repo holds the racing part as a standalone app: it builds, runs and tests on its own.
 
 ---
 
-## About this repository
+## Run it
 
-This is a **source + showcase** repo, not a standalone build:
+Node 20.10 or newer.
 
-- It contains the racing engine modules exactly as they run inside [yassin.app](https://yassin.app). A handful of imports (`Application`, `Resources`, `EventBus`) are the host-site interfaces the engine plugs into — they are intentionally **not** included here, because they belong to the portfolio shell, not to the racing game.
-- **Car 3D models are not committed here.** They are third-party meshes (see [Credits](#credits--licensing)) loaded at runtime by the live site. This repo ships only my own code.
-- To **play**, use the live build at **[yassin.app](https://yassin.app)** — the multiplayer and leaderboard need the deployed Supabase backend.
+```bash
+npm install
+npm run fetch:assets   # car models and race recordings, about 145 MB
+npm run dev            # or: npm run build && node scripts/serve-build.mjs
+```
 
-In other words: read the code here, play the game there.
+The car models and recordings are third-party work with their own licenses, so they are **not committed here**. `fetch:assets` downloads them from a pinned commit of the [portfolio repo](https://github.com/yassinsolim/personal-portfolio). With a local clone of it: `npm run fetch:assets -- --from <path>`.
 
----
-
-## Architecture
-
-The engine is split into focused, single-responsibility modules orchestrated by `RaceManager`.
-
-| Module | File | Responsibility |
-|--------|------|----------------|
-| Race orchestration | `Racing/RaceManager.ts` | Wires every subsystem together; owns race state, mode (solo/multiplayer), and the update loop |
-| Vehicle physics | `Racing/Vehicle/RaceVehicle.ts` | Suspension, grounding, steering, drift, gearing, recovery — the simulation core |
-| Per-car tuning | `carOptions.ts` | Drivetrain, gear ratios, RPM band, mass, wheel radius, steer rates per car |
-| Model loading | `World/Car.ts` | GLB loading, per-car material/paint/wheel handling, model caching |
-| Track | `Racing/Track/NordschleifeTrack.ts` | Procedural Nordschleife geometry, surface sampling, checkpoints |
-| Chase camera | `Racing/Camera/RaceChaseCamera.ts` | Speed-reactive follow camera |
-| Input | `Racing/Input/DrivingInput.ts` | Keyboard/touch driving input |
-| Lap timing | `Racing/Lap/LapTimer.ts` | Sector/lap timing and validation |
-| Engine audio | `Racing/Audio/RaceEngineAudio.ts` | Procedural Web Audio engine sound from live telemetry |
-| Drift effects | `Racing/Effects/DriftSmoke.ts` | Tire-smoke particle effect |
-| Ghost replay | `Racing/Ghost/GhostReplay.ts` | Records and replays your best lap as a translucent ghost |
-| Leaderboard (local) | `Racing/Leaderboard/LocalLeaderboard.ts` | `localStorage` leaderboard + offline fallback |
-| Leaderboard (global) | `Racing/Leaderboard/LeaderboardService.ts` | Supabase-backed global leaderboard |
-| Multiplayer | `Racing/Multiplayer/MultiplayerService.ts` | Supabase Realtime lobbies, presence, position broadcast |
+Without a backend the game runs solo with a leaderboard in `localStorage`. Lobbies and the global board need a Supabase project: see [`docs/RACING_SUPABASE.md`](docs/RACING_SUPABASE.md) and [`supabase/racing.sql`](supabase/racing.sql).
 
 ---
 
-## Vehicle physics
+## What's in it
 
-`RaceVehicle.ts` is a from-scratch arcade-sim model — not a physics-library wrapper. Highlights:
-
-- **Raycast suspension & grounding** — each wheel probes the track via raycasts with suspension travel, anti-sink correction, and predictive high-speed look-ahead so the car hugs Nordschleife's elevation changes and cambered corners instead of clipping through them.
-- **Surface-aware orientation** — body pitch/roll blend toward the road's surface normal and grade, speed-scaled so it's stable at low speed and responsive at high speed.
-- **Drift model** — speed-gated drift entry/release with a visual slip angle up to ~68°, feeding tire smoke and audio slip.
-- **Speed-scaled steering** — low-speed steer boost for tight hairpins, tightened response at high speed for stability.
-- **Airborne handling** — reduced control authority while airborne (transient vs sustained), so jumps over crests behave plausibly.
-- **Automatic recovery** — checkpoint-based fall recovery (with look-back history, cooldowns, and failure limits) and upside-down recovery, so a bad crash respawns you cleanly on the racing line.
-- **Per-car drivetrain simulation** — gear ratios, final drive, idle/redline/shift RPM, brake decel, and RWD/AWD/FWD behavior are read per car from `carOptions.ts`.
-
-### Car roster
-
-Nine cars, each tuned from real published performance data (sources in [`CREDITS.md`](CREDITS.md)):
-
-| Car | Drivetrain | Top speed (km/h) |
-|-----|-----------|------------------|
-| Mercedes-AMG One | AWD | 352 |
-| Mercedes-AMG GT63 S Edition One | AWD | 315 |
-| BMW F90 M5 Competition | AWD | 305 |
-| BMW M8 Competition Coupe | AWD | 305 |
-| Mercedes-AMG C63 S Coupe | RWD | 290 |
-| Mercedes-AMG C63 507 | RWD | 280 |
-| BMW E92 M3 | RWD | 250 |
-| BMW F82 M4 | RWD | 250 |
-| Toyota Crown Platinum | AWD | 208 |
-
----
-
-## 3D models & asset pipeline
-
-- Cars are **glTF/GLB** meshes, loaded and cached at runtime by `World/Car.ts`, which also handles per-car paint colors, glass tint, wheel-node mapping, and decal hints.
-- Models are optimized through a **Blender → DRACO-compressed GLB** pipeline to keep download size and draw cost low for the web.
-- **The car meshes are third-party assets and are not included in this repository.** They are sourced under Creative Commons (Sketchfab) and loaded by the live site only. See [Credits & licensing](#credits--licensing).
-
----
-
-## Procedural track & audio
-
-- **Track:** the Nordschleife geometry is **procedurally generated in-project** (`NordschleifeTrack.ts` + project-owned JSON), not imported from a third-party track asset.
-- **Audio:** engine sound is **synthesized at runtime with the Web Audio API** (`RaceEngineAudio.ts`) — per-car frequency/gain profiles driven by live telemetry (RPM, throttle, gear, slip ratio, drift intensity, drivetrain). No audio samples are used.
-
----
-
-## Multiplayer, leaderboard & ghosts
-
-Backed by **Supabase**, with full graceful degradation — if no backend config is present, the game runs solo with a `localStorage` leaderboard.
-
-- **Lobbies** (`MultiplayerService.ts`): Supabase Realtime **presence + broadcast**. Each player broadcasts car id, position, and orientation so opponents render as live cars on track.
-- **Global leaderboard** (`LeaderboardService.ts`): Postgres table with **row-level security** — anon read + validated insert (name length, plausible lap-time bounds, car id) and **no service-role key in the client**. Schema and RLS policies in [`docs/RACING_SUPABASE.md`](docs/RACING_SUPABASE.md).
-- **Ghost replay** (`GhostReplay.ts`): your best lap is sampled (~45 ms) as position+quaternion keyframes and replayed as a translucent ghost car to race against.
-
----
+- **Driving**: raycast suspension, tyre grip that changes with load, real gearing and torque curves, ABS, traction and stability assists, manual or automatic shifting, rewind.
+- **22 cars**, from the Toyota Crown to the Koenigsegg Jesko, each with its real drivetrain, power, mass and top speed. The Mercedes-AMG C43 Coupe is the default.
+- **Day and night**: an automatic cycle, or fixed day, sunset or night. Every car has working headlights, tail lights and brake lights; the track has streetlights, chevrons and cat's-eyes, and the drift park has floodlights. The hud shows the clock, and `L` switches the headlights.
+- **Garage**: paint and finish, four rear wings fitted to each car (they replace the factory spoiler), rims with 3D previews, stance, interior colours with a cabin camera, upgrades, and Stock, Track, Drift and Street presets.
+- **Cockpit**: live gauge clusters and a turning steering wheel. The front wheels steer in every view.
+- **Multiplayer**: public and private lobbies with collisions and races over Supabase Realtime.
+- **Leaderboards and ghosts**: stock and tuned boards, sector times and a live delta, replays of your own and other drivers' laps, drift scores.
+- **Photo mode**, **gamepad** and **touch** controls.
 
 ## Controls
 
-| Action | Keys |
-|--------|------|
-| Accelerate / Brake-Reverse | `W` / `S` (or `↑` / `↓`) |
-| Steer | `A` / `D` (or `←` / `→`) |
-| (Touch) | On-screen controls on mobile |
-
-Start from the site: **Play Solo** for time attack, **Create Lobby** to host multiplayer.
-
----
-
-## Testing & tooling
-
-- `scripts/run-regression-validation.js` — a **Playwright** harness that launches the live race and asserts physics/behavior (grounding, lap validity, recovery) against regressions.
-- `scripts/game-audit.mjs` — automated game-state audit.
-- `scripts/security-check.mjs` — security checks against the deployed site.
-- `scripts/write-racing-config.js` — build-time generation of the runtime Supabase config from environment variables.
+| Action | Keyboard | Gamepad |
+|---|---|---|
+| Throttle / brake | `W` / `S` or `↑` / `↓` | RT / LT |
+| Steer | `A` / `D` or `←` / `→` | Left stick |
+| Handbrake | `Space` | A |
+| Shift down / up | `Q` / `E` | LB / RB |
+| Camera (chase, far, bumper, hood, cockpit) | `C` | X |
+| Headlights | `L` | |
+| Horn | `H` | Left stick click |
+| Rewind (hold) | `Z` | D-pad down |
+| Back on track / restart lap | `R` / `T` | Y / View |
+| Garage | `G` | |
+| Menu | `M` or `Esc` | Menu |
 
 ---
 
-## Tech stack
+## Performance
 
-**TypeScript**, **Three.js** (WebGL), **Web Audio API**, **Supabase** (Realtime + Postgres), GLB/glTF + **DRACO**, **Blender** (asset pipeline), **Playwright** (testing), Webpack.
+Only the selected car is loaded; on a first visit that is the C43, a 1.74 MB KTX2 model. The other 21 load when picked. Scenery and trackside lamps are instanced, and the graphics settings drop by themselves on weak GPUs and phones.
+
+Measured with Playwright (Chromium, RTX 5080, 60 Hz so frame times are capped at 16.7 ms):
+
+| Scene | Median frame | p99 frame | Draw calls |
+|---|---|---|---|
+| Showroom, 1600×900 | 16.6 ms | 17.7 ms | 146 |
+| Nordschleife, day | 16.6 ms | 18.4 ms | 240 |
+| Nordschleife, sunset | 16.7 ms | 18.0 ms | 252 |
+| Nordschleife, night | 16.6 ms | 18.3 ms | 251 |
+| Phone layout, low settings (emulated on the same GPU) | 16.6 ms | 17.5–18.1 ms | 95–99 |
 
 ---
 
-## Credits & licensing
+## Code map
 
-My original work in this repository (all racing engine code, the procedural track, the procedural audio, the multiplayer/leaderboard/ghost systems, and the tooling) is released under the [MIT License](LICENSE).
+| Path | What |
+|---|---|
+| `src/Application/Racing/RaceManager.ts` | Ties a race together: car, track, camera, laps, lobby |
+| `src/Application/Racing/Vehicle/` | Physics, tyres, assists, lights, cockpit |
+| `src/Application/Racing/Track/` | Nordschleife and drift park, racing line, lamps |
+| `src/Application/Racing/Visuals/` | Time of day, terrain, forest, graphics presets |
+| `src/Application/Racing/Garage/` | Garage scene, wings, interiors, presets |
+| `src/Application/Racing/Audio/` | Engine voices, tyres, wind, horns |
+| `src/Application/Racing/Multiplayer/`, `Leaderboard/`, `Ghost/`, `Lap/` | Lobbies, boards, replays, timing |
+| `src/Application/World/` | The showroom and car loading |
+| `src/Application/UI/` | React hud, menus and garage panels |
+| `src/Application/carOptions.ts` | The 22 cars and their data |
+| `supabase/` | Leaderboard schema, row-level security and its SQL tests |
 
-This game was originally developed inside a fork of [Henry Heffernan's portfolio](https://github.com/henryjeff/portfolio-website) (MIT); the inner desktop experience on the live site is [Dustin Brett's daedalOS](https://github.com/DustinBrett/daedalOS). **Neither is included or claimed here** — this repo is only the racing engine I authored.
+## Checks
 
-**Car 3D models** are third-party models from the [Sketchfab](https://sketchfab.com) community, used under their respective Creative Commons licenses on the live site and **not redistributed in this repo**. Vehicle performance values are tuned from publicly published manufacturer/press data, cited in [`CREDITS.md`](CREDITS.md). Libraries (Three.js, Supabase JS) are MIT-licensed by their authors.
+```bash
+npm run check            # TypeScript
+npm test                 # unit tests
+npm run test:drivetrain  # gearing and acceleration against reference data
+npm run game:audit       # static audit of the game's files
+```
+
+Some tests read the car models, so run `fetch:assets` first.
+
+---
+
+## Credits and licensing
+
+My code in this repo is under the [MIT License](LICENSE). The app shell grew out of [Henry Heffernan's portfolio](https://github.com/henryjeff/portfolio-website) (MIT).
+
+The car models come from the Sketchfab community under Creative Commons licenses, some of them non-commercial. The engine recordings have their own licenses. [`CREDITS.md`](CREDITS.md) lists every author, license and change, and the sources of the performance data.
 
 ---
 

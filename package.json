@@ -1,7 +1,8 @@
 {
   "name": "nordschleife-racer",
-  "version": "1.0.0",
-  "description": "Browser arcade-sim racing engine (TypeScript + Three.js): custom vehicle physics, procedural Nordschleife track, real-time Supabase multiplayer, ghost replays, and a global leaderboard. Engine source behind yassin.app.",
+  "version": "2.0.0",
+  "private": true,
+  "description": "Browser sim racing on the Nürburgring Nordschleife (TypeScript + Three.js): custom vehicle physics, 22 cars, a day/night cycle, a tuning garage, real-time multiplayer, ghost replays and a global leaderboard.",
   "homepage": "https://yassin.app",
   "author": "Yassin Soliman (https://yassin.app)",
   "license": "MIT",
@@ -16,20 +17,58 @@
     "multiplayer",
     "nurburgring"
   ],
-  "//": "Source + showcase repo — see README 'About this repository'. Runtime engine deps and the author's own tooling scripts are listed below; the playable build (with the host site, car meshes, and Supabase backend) lives at yassin.app.",
+  "engines": {
+    "node": ">=20.10.0"
+  },
   "scripts": {
+    "fetch:assets": "node scripts/fetch-assets.mjs",
+    "prebuild": "node scripts/write-racing-config.js && node scripts/build-ktx2-worker.mjs",
+    "build": "webpack --config ./bundler/webpack.prod.js",
+    "predev": "node scripts/write-racing-config.js && node scripts/build-ktx2-worker.mjs",
+    "dev": "webpack serve --config ./bundler/webpack.dev.js",
+    "check": "tsc --noEmit -p src --skipLibCheck",
+    "test": "node --test \"scripts/test/*.test.mjs\"",
+    "test:drivetrain": "node --test scripts/race-drivetrain.test.mjs",
+    "check:drivetrain": "node scripts/race-drivetrain-check.mjs",
     "game:audit": "node scripts/game-audit.mjs",
     "validate:race": "node scripts/run-regression-validation.js",
-    "security:check": "node scripts/security-check.mjs https://yassin.app",
-    "write:config": "node scripts/write-racing-config.js"
+    "security:check": "node scripts/security-check.mjs https://yassin.app"
   },
   "dependencies": {
-    "three": "^0.160.0",
-    "@supabase/supabase-js": "^2.0.0"
+    "@supabase/supabase-js": "^2.57.2",
+    "lil-gui": "^0.21.0",
+    "react": "^17.0.2",
+    "react-dom": "^17.0.2",
+    "stats.js": "^0.17.0",
+    "three": "^0.186.1"
   },
   "devDependencies": {
-    "typescript": "^5.0.0",
-    "@types/three": "^0.160.0",
-    "playwright": "^1.40.0"
+    "@babel/core": "^7.16.12",
+    "@babel/preset-env": "^7.16.11",
+    "@babel/preset-react": "^7.16.7",
+    "@babel/preset-typescript": "^7.16.7",
+    "@gltf-transform/core": "^4.5.0",
+    "@gltf-transform/extensions": "^4.5.0",
+    "@gltf-transform/functions": "^4.5.0",
+    "@types/react": "^17.0.43",
+    "@types/react-dom": "^17.0.14",
+    "@types/stats.js": "^0.17.0",
+    "@types/three": "^0.186.0",
+    "babel-loader": "^10.1.1",
+    "clean-webpack-plugin": "^4.0.0",
+    "copy-webpack-plugin": "^14.0.0",
+    "css-loader": "^6.5.1",
+    "draco3dgltf": "^1.5.7",
+    "html-loader": "^3.1.0",
+    "html-webpack-plugin": "^5.5.0",
+    "mini-css-extract-plugin": "^2.5.3",
+    "playwright": "^1.58.2",
+    "portfinder-sync": "0.0.2",
+    "ts-loader": "^9.2.8",
+    "typescript": "^5.9.3",
+    "webpack": "^5.106.2",
+    "webpack-cli": "^7.0.2",
+    "webpack-dev-server": "^5.2.4",
+    "webpack-merge": "^5.8.0"
   }
 }

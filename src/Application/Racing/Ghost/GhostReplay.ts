@@ -1,10 +1,21 @@
 import * as THREE from 'three';
 import { carOptionsById, defaultCarId } from '../../carOptions';
 import Application from '../../Application';
+import { legacyColor } from '../../Utils/LegacyColor';
+import { LOCAL_GHOST_KEY } from '../Leaderboard/season';
+import CarLights from '../Vehicle/CarLights';
+import { speedAt } from './replayStats';
 
-const STORAGE_KEY = 'yassinverse:nordschleife:ghost:v1';
-const SAMPLE_INTERVAL_MS = 45;
+const STORAGE_KEY = LOCAL_GHOST_KEY;
+const SAMPLE_INTERVAL_MS = 60;
 const GHOST_OPACITY = 0.38;
+// 16 minutes, the slowest car's lap of the real ring fits
+const MAX_RECORDING_SAMPLES = 16000;
+// a replay has no pedals in it: losing speed faster than this is the brakes
+const BRAKING_DECEL = 4.5;
+const BRAKING_WINDOW_MS = 240;
+// the lamps of a ghost you see through
+const GHOST_LAMPS = 0.35;
 
 type GhostSample = {
     t: number;
@@ -36,13 +47,24 @@ type GhostTelemetry = {
 };
 
 type PreparedGhostModelProvider = (carId: string) => THREE.Group | null;
+type PreparedGhostModelLoader = (carId: string) => Promise<THREE.Group | null>;
+type GhostGroundSampler = (
+    x: number,
+    z: number,
+    normal: THREE.Vector3
+) => number | null;
 
 export default class GhostReplay {
     root: THREE.Group;
     ghostMesh: THREE.Object3D;
+    // null on a stand-in, which has no lamps worked out
+    lights: CarLights | null = null;
     ghostMaterialOverrides: THREE.Material[];
     resources: Application['resources'];
     getPreparedModel: PreparedGhostModelProvider | null;
+    loadPreparedModel: PreparedGhostModelLoader | null;
+    ghostCarId: string | null;
+    ghostIsStandIn: boolean;
     fallbackGeometry: THREE.BoxGeometry;
     fallbackMaterial: THREE.MeshBasicMaterial;
     playbackSamples: GhostSample[];
@@ -51,20 +73,41 @@ export default class GhostReplay {
     active: boolean;
     lapStartMs: number;
     playbackTimeMs: number;
+    // playback waits at the start while the lap clock is armed
+    held = false;
+    // drawn whole, for watching a lap rather than racing it
+    solid = false;
     playbackDurationMs: number;
     bestLapTimeMs: number;
     carId: string;
     lastSampleAtMs: number;
     externalReplay: GhostLapReplay | null;
     lastCompletedLapReplay: GhostLapReplay | null;
+    sampleGround: GhostGroundSampler | null;
+    ghostRideHeight: number;
+    groundNormal: THREE.Vector3;
+    ghostForward: THREE.Vector3;
+    ghostSide: THREE.Vector3;
+    ghostBasis: THREE.Matrix4;
 
     constructor(
         parent: THREE.Object3D,
-        getPreparedModel: PreparedGhostModelProvider | null = null
+        getPreparedModel: PreparedGhostModelProvider | null = null,
+        sampleGround: GhostGroundSampler | null = null,
+        loadPreparedModel: PreparedGhostModelLoader | null = null
     ) {
         const app = new Application();
         this.resources = app.resources;
         this.getPreparedModel = getPreparedModel;
+        this.loadPreparedModel = loadPreparedModel;
+        this.ghostCarId = null;
+        this.ghostIsStandIn = false;
+        this.sampleGround = sampleGround;
+        this.ghostRideHeight = 0;
+        this.groundNormal = new THREE.Vector3();
+        this.ghostForward = new THREE.Vector3();
+        this.ghostSide = new THREE.Vector3();
+        this.ghostBasis = new THREE.Matrix4();
 
         this.root = new THREE.Group();
         this.root.name = 'race-ghost-root';
@@ -72,7 +115,7 @@ export default class GhostReplay {
 
         this.fallbackGeometry = new THREE.BoxGeometry(2.1, 1.2, 4.4);
         this.fallbackMaterial = new THREE.MeshBasicMaterial({
-            color: 0x6fe7ff,
+            color: legacyColor(0x6fe7ff),
             transparent: true,
             opacity: 0.3,
             depthWrite: false,
@@ -86,7 +129,6 @@ export default class GhostReplay {
         this.recordingSamples = [];
         this.recording = false;
         this.active = false;
-        this.lapStartMs = 0;
         this.playbackTimeMs = 0;
         this.playbackDurationMs = 0;
         this.bestLapTimeMs = 0;
@@ -100,18 +142,34 @@ export default class GhostReplay {
 
     setActive(active: boolean) {
         this.active = active;
-        this.root.visible = active && this.getActivePlaybackSamples().length > 1;
-        if (!active) {
-            this.recording = false;
-            this.playbackTimeMs = 0;
+        // the car may have finished loading while the race was closed
+        if (active && this.ghostIsStandIn && this.ghostCarId) {
+            this.setGhostCar(this.ghostCarId);
         }
+        this.root.visible = active && this.getActivePlaybackSamples().length > 1;
+        // a lap being recorded carries on: hiding the ghost (picking off, or
+        // after watching a lap) mustn't lose this lap's replay
+        if (!active) this.playbackTimeMs = 0;
     }
 
+    // recording and playback both run from the lap's first instant, so the
+    // ghost always races the lap from its start
     startLap(nowMs: number) {
         this.recording = true;
         this.recordingSamples = [];
         this.lapStartMs = nowMs;
         this.lastSampleAtMs = -Infinity;
+        this.held = false;
+        this.playbackTimeMs = 0;
+    }
+
+    // the clock is armed (or waiting for the line): nothing records and the
+    // ghost waits on its start pose
+    holdAtStart() {
+        this.recording = false;
+        this.recordingSamples = [];
+        this.held = true;
+        this.playbackTimeMs = 0;
     }
 
     cancelLap() {
@@ -120,8 +178,29 @@ export default class GhostReplay {
     }
 
     capture(nowMs: number, telemetry: GhostTelemetry) {
-        if (!this.recording) return;
+        if (
+            !this.recording ||
+            !Number.isFinite(nowMs) ||
+            !Number.isFinite(this.lapStartMs)
+        ) {
+            return;
+        }
         if (nowMs - this.lastSampleAtMs < SAMPLE_INTERVAL_MS) return;
+
+        const { position, quaternion } = telemetry;
+        if (
+            ![
+                position.x,
+                position.y,
+                position.z,
+                quaternion.x,
+                quaternion.y,
+                quaternion.z,
+                quaternion.w,
+            ].every(Number.isFinite)
+        ) {
+            return;
+        }
 
         if (!this.externalReplay && telemetry.carId && telemetry.carId !== this.carId) {
             this.setGhostCar(telemetry.carId);
@@ -131,21 +210,57 @@ export default class GhostReplay {
         const t = nowMs - this.lapStartMs;
         const sample: GhostSample = {
             t,
-            x: telemetry.position.x,
-            y: telemetry.position.y,
-            z: telemetry.position.z,
-            qx: telemetry.quaternion.x,
-            qy: telemetry.quaternion.y,
-            qz: telemetry.quaternion.z,
-            qw: telemetry.quaternion.w,
+            x: position.x,
+            y: position.y,
+            z: position.z,
+            qx: quaternion.x,
+            qy: quaternion.y,
+            qz: quaternion.z,
+            qw: quaternion.w,
         };
         this.recordingSamples.push(sample);
+        this.compactRecordingSamples();
         this.carId = telemetry.carId;
+    }
+
+    compactRecordingSamples() {
+        if (this.recordingSamples.length <= MAX_RECORDING_SAMPLES) return;
+
+        let writeIndex = 0;
+        for (
+            let readIndex = 0;
+            readIndex < this.recordingSamples.length;
+            readIndex += 2
+        ) {
+            this.recordingSamples[writeIndex++] =
+                this.recordingSamples[readIndex];
+        }
+        this.recordingSamples.length = writeIndex;
+    }
+
+    finalizeRecording(lapTimeMs: number) {
+        const firstSample = this.recordingSamples[0];
+        const lastSample =
+            this.recordingSamples[this.recordingSamples.length - 1];
+        if (
+            !firstSample ||
+            !lastSample ||
+            !Number.isFinite(lapTimeMs) ||
+            lapTimeMs <= lastSample.t
+        ) {
+            return;
+        }
+
+        this.recordingSamples.push({
+            ...firstSample,
+            t: lapTimeMs,
+        });
     }
 
     completeLap(valid: boolean, lapTimeMs: number) {
         if (!this.recording) return;
         this.recording = false;
+        this.finalizeRecording(lapTimeMs);
 
         if (valid && this.recordingSamples.length >= 8) {
             this.lastCompletedLapReplay = {
@@ -195,6 +310,20 @@ export default class GhostReplay {
         }
     }
 
+    // your best lap taken off the board: its ghost goes from this device too
+    forgetBest(lapTimeMs: number) {
+        if (!this.bestLapTimeMs || Math.floor(this.bestLapTimeMs) !== lapTimeMs) return;
+        this.bestLapTimeMs = 0;
+        this.playbackSamples = [];
+        this.playbackDurationMs = 0;
+        try {
+            window.localStorage.removeItem(STORAGE_KEY);
+        } catch {
+            // storage blocked, it's gone until a reload
+        }
+        this.root.visible = this.active && this.getActivePlaybackSamples().length > 1;
+    }
+
     load() {
         if (typeof window === 'undefined') return;
         try {
@@ -241,7 +370,8 @@ export default class GhostReplay {
         if (
             Number.isFinite(expectedLapTimeMs) &&
             expectedLapTimeMs &&
-            this.lastCompletedLapReplay.lapTimeMs !== Math.floor(expectedLapTimeMs)
+            Math.floor(this.lastCompletedLapReplay.lapTimeMs) !==
+                Math.floor(expectedLapTimeMs)
         ) {
             return null;
         }
@@ -259,24 +389,75 @@ export default class GhostReplay {
     }
 
     getActivePlaybackDurationMs() {
+        const replayDuration = this.externalReplay?.lapTimeMs;
+        if (
+            typeof replayDuration === 'number' &&
+            Number.isFinite(replayDuration) &&
+            replayDuration > 0
+        ) {
+            return replayDuration;
+        }
         const samples = this.getActivePlaybackSamples();
-        return samples[samples.length - 1]?.t || 0;
+        const lastSample = samples.length > 0 ? samples[samples.length - 1] : undefined;
+        return this.playbackDurationMs || lastSample?.t || 0;
     }
 
-    update(deltaSeconds: number) {
+    // with a lap time the ghost is where its lap was at that time
+    update(deltaSeconds: number, lapTimeMs?: number) {
         const samples = this.getActivePlaybackSamples();
         const durationMs = this.getActivePlaybackDurationMs();
         if (!this.active || samples.length < 2) return;
         if (!durationMs) return;
 
-        this.playbackTimeMs =
-            (this.playbackTimeMs + deltaSeconds * 1000) % durationMs;
+        if (lapTimeMs !== undefined) {
+            this.playbackTimeMs = lapTimeMs % durationMs;
+        } else if (!this.held) {
+            this.playbackTimeMs =
+                (this.playbackTimeMs + deltaSeconds * 1000) % durationMs;
+        }
 
         const sample = this.sampleAt(this.playbackTimeMs, samples);
         if (!sample) return;
 
         this.ghostMesh.position.set(sample.x, sample.y, sample.z);
         this.ghostMesh.quaternion.set(sample.qx, sample.qy, sample.qz, sample.qw);
+        this.snapGhostToRoad(sample);
+    }
+
+    // the ghost car's lamps. on: the switch, 0..1
+    updateLights(deltaSeconds: number, on: number, night: number) {
+        if (!this.lights || !this.root.visible) return;
+        const samples = this.getActivePlaybackSamples();
+        const before = speedAt(samples, this.playbackTimeMs - BRAKING_WINDOW_MS / 2);
+        const after = speedAt(samples, this.playbackTimeMs + BRAKING_WINDOW_MS / 2);
+        const braking = before - after > (BRAKING_DECEL * BRAKING_WINDOW_MS) / 1000;
+        const shown = this.solid ? 1 : GHOST_LAMPS;
+        this.lights.update(deltaSeconds, on, braking ? 1 : 0, night, false, shown);
+    }
+
+    // replays keep their line but take height and tilt from the road as it is
+    // now, so laps recorded before a track change don't float or sink
+    snapGhostToRoad(sample: { x: number; z: number }) {
+        if (!this.sampleGround || !this.ghostRideHeight) return;
+        const groundY = this.sampleGround(
+            sample.x,
+            sample.z,
+            this.groundNormal
+        );
+        if (groundY === null) return;
+
+        const forward = this.ghostForward
+            .set(0, 0, 1)
+            .applyQuaternion(this.ghostMesh.quaternion)
+            .projectOnPlane(this.groundNormal);
+        if (forward.lengthSq() < 1e-8) return;
+        forward.normalize();
+        const side = this.ghostSide
+            .crossVectors(this.groundNormal, forward)
+            .normalize();
+        this.ghostBasis.makeBasis(side, this.groundNormal, forward);
+        this.ghostMesh.quaternion.setFromRotationMatrix(this.ghostBasis);
+        this.ghostMesh.position.y = groundY + this.ghostRideHeight;
     }
 
     buildFallbackGhostMesh() {
@@ -295,14 +476,31 @@ export default class GhostReplay {
 
     makeGhostMaterial(material: THREE.Material) {
         const cloned = material.clone();
-        if ('transparent' in cloned) cloned.transparent = true;
-        if ('opacity' in cloned) cloned.opacity = GHOST_OPACITY;
-        if ('depthWrite' in cloned) cloned.depthWrite = false;
+        cloned.userData.ghostBase = {
+            transparent: cloned.transparent,
+            opacity: cloned.opacity,
+            depthWrite: cloned.depthWrite,
+            fog: 'fog' in cloned ? cloned.fog : undefined,
+        };
         if ('colorWrite' in cloned) cloned.colorWrite = true;
-        if ('fog' in cloned) cloned.fog = false;
-        cloned.needsUpdate = true;
+        this.styleGhostMaterial(cloned);
         this.ghostMaterialOverrides.push(cloned);
         return cloned;
+    }
+
+    styleGhostMaterial(material: THREE.Material) {
+        const base = material.userData.ghostBase;
+        material.transparent = this.solid ? base.transparent : true;
+        material.opacity = this.solid ? base.opacity : GHOST_OPACITY;
+        material.depthWrite = this.solid ? base.depthWrite : false;
+        if ('fog' in material) material.fog = this.solid ? base.fog : false;
+        material.needsUpdate = true;
+    }
+
+    setSolid(solid: boolean) {
+        if (solid === this.solid) return;
+        this.solid = solid;
+        this.ghostMaterialOverrides.forEach((material) => this.styleGhostMaterial(material));
     }
 
     setGhostCar(carId: string) {
@@ -313,15 +511,19 @@ export default class GhostReplay {
         this.ghostMaterialOverrides = [];
 
         const option = carOptionsById[carId] || carOptionsById[defaultCarId];
-        const preparedModel = this.getPreparedModel?.(option?.id || carId) || null;
+        const ghostCarId = option?.id || carId;
+        this.ghostCarId = ghostCarId;
+        const preparedModel = this.getPreparedModel?.(ghostCarId) || null;
         const gltf = !preparedModel && option
             ? this.resources.items.gltfModel[option.resourceName]
             : null;
         const scene = preparedModel || gltf?.scene;
 
+        this.lights?.dispose();
+        this.lights = null;
         let nextGhost: THREE.Object3D = this.buildFallbackGhostMesh();
         if (scene) {
-            const clone = scene.clone(true);
+            const clone = this.cloneGhostScene(scene);
             clone.name = 'race-ghost-car';
 
             if (!preparedModel) {
@@ -347,7 +549,21 @@ export default class GhostReplay {
                 }
             });
             nextGhost = clone;
+            if (preparedModel) {
+                // a prepared model sits on its wheels through its own offset,
+                // so the replayed pose goes on a pivot instead of the model
+                const pivot = new THREE.Group();
+                pivot.name = 'race-ghost-car';
+                pivot.add(clone);
+                this.lights = new CarLights(pivot);
+                this.lights.fit(clone);
+                nextGhost = pivot;
+            }
         }
+        this.ghostRideHeight = preparedModel
+            ? Number(preparedModel.userData.raceRideHeight) || 0
+            : this.groundStandIn(nextGhost, ghostCarId);
+        this.ghostIsStandIn = !preparedModel;
 
         const previousGhost = this.ghostMesh;
         this.root.add(nextGhost);
@@ -356,6 +572,31 @@ export default class GhostReplay {
         this.ghostMesh = nextGhost;
         this.root.remove(previousGhost);
         this.disposeGhostOverrides(previousOverrides);
+    }
+
+    // clone() deep copies userData through json and the wheel rig holds whole
+    // meshes, so it's left off the clone like the remote cars do
+    cloneGhostScene(scene: THREE.Object3D) {
+        const wheelRig = scene.userData.raceWheelRig;
+        delete scene.userData.raceWheelRig;
+        try {
+            return scene.clone(true);
+        } finally {
+            if (wheelRig) scene.userData.raceWheelRig = wheelRig;
+        }
+    }
+
+    // the stand-in isn't set on its wheels, so it rides on its own bottom
+    // until the real car finishes loading and gets swapped in
+    groundStandIn(standIn: THREE.Object3D, carId: string) {
+        this.loadPreparedModel?.(carId).then((model) => {
+            if (model && this.ghostCarId === carId) {
+                this.setGhostCar(carId);
+            }
+        });
+        standIn.updateMatrixWorld(true);
+        const bottom = new THREE.Box3().setFromObject(standIn).min.y;
+        return Number.isFinite(bottom) ? -bottom : 0;
     }
 
     sampleAt(timeMs: number, samples: GhostSample[]) {
@@ -386,9 +627,5 @@ export default class GhostReplay {
             qz: q.z,
             qw: q.w,
         };
-    }
-
-    getBestLapTimeMs() {
-        return this.externalReplay?.lapTimeMs || this.bestLapTimeMs;
     }
 }

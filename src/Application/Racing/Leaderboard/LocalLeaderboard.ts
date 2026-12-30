@@ -1,4 +1,6 @@
 import { randomInt } from '../../Utils/Random';
+import type { PlayerBadge } from '../Profile/profile';
+import { LOCAL_LAPS_KEY } from './season';
 
 export type LeaderboardEntry = {
     id: string;
@@ -7,9 +9,16 @@ export type LeaderboardEntry = {
     carId: string;
     createdAt: string;
     source: 'local' | 'remote';
+    // the garage tune code when the lap was set on a tuned car
+    tune?: string;
+    // whose lap it is on the board, and their badge
+    playerId?: string | null;
+    player?: PlayerBadge | null;
+    // set when walls and grass cost more time (the board's last season)
+    lastSeason?: boolean;
 };
 
-const STORAGE_KEY = 'yassinverse:nordschleife:leaderboard:v1';
+const STORAGE_KEY = LOCAL_LAPS_KEY;
 
 export default class LocalLeaderboard {
     entries: LeaderboardEntry[];
@@ -47,8 +56,10 @@ export default class LocalLeaderboard {
         }
     }
 
-    getTop(limit = 12) {
-        return this.entries.slice(0, limit);
+    getTop(limit = 12, board: 'stock' | 'tuned' = 'stock') {
+        return this.entries
+            .filter((entry) => (board === 'tuned' ? Boolean(entry.tune) : !entry.tune))
+            .slice(0, limit);
     }
 
     add(entry: Omit<LeaderboardEntry, 'id' | 'createdAt' | 'source'>) {
@@ -64,5 +75,15 @@ export default class LocalLeaderboard {
         this.entries = this.entries.slice(0, 64);
         this.write();
         return next;
+    }
+
+    // takes laps off this device's board, returns them
+    removeWhere(match: (entry: LeaderboardEntry) => boolean) {
+        const removed = this.entries.filter(match);
+        if (removed.length) {
+            this.entries = this.entries.filter((entry) => !match(entry));
+            this.write();
+        }
+        return removed;
     }
 }

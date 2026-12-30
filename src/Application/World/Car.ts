@@ -3,40 +3,56 @@ import Application from '../Application';
 import Resources from '../Utils/Resources';
 import UIEventBus from '../UI/EventBus';
 import { applyBmwM5GlassTint } from '../Utils/BmwM5GlassTint';
-import { carOptionsById, defaultCarId, getStoredCarId } from '../carOptions';
+import { applyCarFinish } from '../Utils/CarFinish';
+import { addContactShadow } from './CarContactShadow';
+import { freeModel } from '../Utils/freeModel';
+import { CAR_GROUND_Y, FLOOR_Y, UNITS_PER_METRE } from './layout';
+import { carOptionsById, getStoredCarId } from '../carOptions';
 import type { CarOption } from '../carOptions';
+import { applyCarLook } from '../Racing/Garage/carLook';
+import { loadLook } from '../Racing/Garage/garage';
+import {
+    LEGACY_LIGHT_SCALE,
+    legacyColor,
+    setLegacyHex,
+} from '../Utils/LegacyColor';
 
-const BASE_CAR_SCALE = 27;
-const CAR_POSITION = new THREE.Vector3(-2400, 0, -7600);
 const CAR_ROTATION = new THREE.Euler(0, -Math.PI / 2, 0);
 const CAR_ENV_INTENSITY = 0.95;
 const TOYOTA_CROWN_ID = 'toyota-crown-platinum';
 const BMW_F90_M5_COMPETITION_ID = 'bmw-f90-m5-competition';
 const BMW_M8_COMPETITION_COUPE_ID = 'bmw-m8-competition-coupe';
 const MERCEDES_GT63S_EDITION_ONE_ID = 'mercedes-gt63s-edition-one';
-const BODY_BLUE = new THREE.Color(0x050f2f);
-const BMW_M8_FROZEN_MARINA_BAY_BLUE = new THREE.Color(0x040924);
-const BMW_F90_M5_METALLIC_MARINA_BAY_BLUE = new THREE.Color(0x040924);
-const TOYOTA_CROWN_GRAY = new THREE.Color(0x8f9296);
+const KEEP_EXPORT_MATERIALS = new Set([
+    'amg-one',
+    'amg-c43-coupe',
+    MERCEDES_GT63S_EDITION_ONE_ID,
+    'lamborghini-huracan',
+    'lamborghini-aventador-s',
+    'ferrari-laferrari',
+    'mclaren-p1',
+    'porsche-918-spyder',
+    'bugatti-chiron-super-sport',
+    'koenigsegg-jesko',
+    'pagani-huayra',
+    'mclaren-senna',
+    'ferrari-sf90-stradale',
+    'aston-martin-valkyrie',
+    'toyota-supra-mk4',
+]);
+const BODY_BLUE = legacyColor(0x050f2f);
+const BMW_M8_FROZEN_MARINA_BAY_BLUE = legacyColor(0x040924);
+const BMW_F90_M5_METALLIC_MARINA_BAY_BLUE = legacyColor(0x040924);
+const TOYOTA_CROWN_GRAY = legacyColor(0x8f9296);
 const TOYOTA_CROWN_SCALE = 0.95;
 const TOYOTA_CROWN_ROTATION_OFFSET = Math.PI / 2;
-const TOYOTA_CROWN_POSITION_OFFSET = new THREE.Vector3(400, 0, 0);
-const TOYOTA_CROWN_BACK_SHIFT = 1 / 6;
-const TOYOTA_CROWN_FORWARD_SHIFT = -0.5;
-const TOYOTA_CROWN_DESK_WIDTH_SHIFT = 0.15;
-const MOBILE_MAX_WIDTH = 768;
-const MOBILE_CAR_BACK_SHIFT = 0.12;
-const WHEEL_SILVER = new THREE.Color(0xcfd3da);
-const GT63_DECAL_HINTS = [
-    'stripe',
-    'decal',
-    'livery',
-    'edition',
-    'mizo',
-    'satin metallic blue',
-    'satin metallic red',
-    'satin metallic dark',
-];
+const WHEEL_SILVER = legacyColor(0xcfd3da);
+// the tyres sit 11 units under the floor (see CAR_GROUND_Y). the contact
+// shadow goes about 3 mm above the floor: from the tyres it sat under it and
+// only showed through the depth bias, which breaks up into streaks
+const SHADOW_FLOOR_GAP = 8;
+// pixels the pointer may move between press and release and still be a click
+const CLICK_SLOP = 6;
 
 export default class Car {
     application: Application;
@@ -46,9 +62,7 @@ export default class Car {
     raycaster: THREE.Raycaster;
     model: THREE.Group | null;
     currentCarId: string;
-    cachedModels: Map<string, THREE.Group>;
     loadingPromises: Map<string, Promise<THREE.Group>>;
-    sceneUnitsPerMeter: number;
 
     constructor() {
         this.application = new Application();
@@ -58,9 +72,7 @@ export default class Car {
         this.raycaster = new THREE.Raycaster();
         this.model = null;
         this.currentCarId = getStoredCarId();
-        this.cachedModels = new Map();
         this.loadingPromises = new Map();
-        this.sceneUnitsPerMeter = this.getSceneUnitsPerMeter();
 
         this.setModel(this.currentCarId);
         this.addLights();
@@ -73,7 +85,14 @@ export default class Car {
             if (!carId || carId === this.currentCarId) return;
             if (!carOptionsById[carId]) return;
             this.currentCarId = carId;
-            this.setModel(carId);
+            // out of sight during the race and the garage: the room gets its
+            // car when it's back, not every car that was tried on the way
+            if (!this.application.world?.raceManager?.active) this.setModel(carId);
+        });
+        // ahead of RaceTransition's handler, which dresses the car
+        UIEventBus.on('raceMode:changed', (state: { active?: boolean } | undefined) => {
+            if (state?.active || this.model?.userData.roomCarId === this.currentCarId) return;
+            this.setModel(this.currentCarId);
         });
     }
 
@@ -87,13 +106,49 @@ export default class Car {
         this.loadCarModel(carId);
     }
 
+    // the last car leaves the gpu. its file goes too, unless the race still
+    // has that car ready: it lets go of it itself (RaceVehicle.trimModels)
+    freeCar(last: THREE.Group, next: THREE.Group) {
+        const raced = this.application.world?.raceManager?.vehicle.cachedModels;
+        const keep = [next, ...(raced ? raced.values() : [])];
+        freeModel(last, keep);
+        const lastId = last.userData.roomCarId as string;
+        if (!raced?.has(lastId)) {
+            this.resources.freeGltf(carOptionsById[lastId].resourceName, keep);
+        }
+    }
+
     swapCar(car: THREE.Group) {
-        if (this.model && this.model !== car) {
-            this.scene.remove(this.model);
+        const last = this.model;
+        if (last && last !== car) {
+            this.scene.remove(last);
+            this.freeCar(last, car);
         }
 
         this.model = car;
         this.scene.add(car);
+        // the saved paint straight away; rims, the kit and the cabin need the
+        // race's prepared car (RaceTransition.dressRoomCar)
+        applyCarLook(car, this.currentCarId, {
+            ...loadLook(this.currentCarId),
+            wheels: 'stock',
+            spoiler: 'none',
+            ride: 0,
+            // the cut that keeps the dash stock is made with that car too
+            interiorColor: null,
+        });
+        UIEventBus.dispatch('car:roomModelReady', this.currentCarId);
+    }
+
+    // the car on the floor, once it's the picked one
+    ensureCarModel(carId: string): Promise<THREE.Group | null> {
+        const loading = this.loadingPromises.get(carId);
+        if (loading) {
+            return loading.catch(() => null);
+        }
+        return Promise.resolve(
+            this.model?.userData.roomCarId === carId ? this.model : null
+        );
     }
 
     swapCarIfCurrent(carId: string, car: THREE.Group) {
@@ -114,7 +169,8 @@ export default class Car {
         }
 
         const loadPromise = new Promise<THREE.Group>((resolve, reject) => {
-            this.resources.loaders.gltfLoader.load(
+            // ktx2 when the decoder works, same as the preloaded cars
+            this.resources.loadModel(
                 carOption.modelPath,
                 (gltf) => {
                     this.resources.items.gltfModel[carOption.resourceName] = gltf;
@@ -123,20 +179,14 @@ export default class Car {
                     this.prepareCarModel(car, carOption);
                     resolve(car);
                 },
-                undefined,
-                (error) => {
-                    reject(error);
-                }
+                reject
             );
         });
 
         this.loadingPromises.set(carId, loadPromise);
 
         loadPromise
-            .then((car) => {
-                this.cachedModels.set(carId, car);
-                this.swapCarIfCurrent(carId, car);
-            })
+            .then((car) => this.swapCarIfCurrent(carId, car))
             .catch(() => {})
             .finally(() => {
                 this.loadingPromises.delete(carId);
@@ -144,8 +194,7 @@ export default class Car {
     }
 
     getPreparedCar(carId: string) {
-        const cached = this.cachedModels.get(carId);
-        if (cached) return cached;
+        if (this.model?.userData.roomCarId === carId) return this.model;
 
         const carOption = carOptionsById[carId];
         if (!carOption) return null;
@@ -157,100 +206,34 @@ export default class Car {
         this.cloneMaterials(car);
         this.prepareCarModel(car, carOption);
 
-        this.cachedModels.set(carId, car);
-
         return car;
     }
 
     prepareCarModel(car: THREE.Group, carOption: CarOption) {
-        if (!this.sceneUnitsPerMeter) {
-            this.sceneUnitsPerMeter = this.getSceneUnitsPerMeter();
-        }
+        car.userData.roomCarId = carOption.id;
         const scale = this.getCarScale(car, carOption) * this.getCarScaleFactor(
             carOption
         );
         car.scale.setScalar(scale);
         car.rotation.copy(this.getCarRotation(carOption));
-        if (carOption.id !== MERCEDES_GT63S_EDITION_ONE_ID) {
-            this.applyEnvironment(car);
-        }
+        this.applyEnvironment(car);
         this.applyTextureQuality(car);
         this.applyMaterialStyling(car, carOption);
-        this.applyGt63DecalDepthFix(car, carOption);
+        applyCarFinish(car, carOption);
 
         car.updateMatrixWorld(true);
 
-        // Drop the car to the ground plane based on its bounding box
-        const bbox = new THREE.Box3().setFromObject(car);
-        // Some models (e.g., Toyota) have their geometry offset from origin.
-        const pivotOffset = this.getPivotOffset(bbox, carOption);
-        const groundY = this.getGroundYFromScene();
-        const groundOffset = groundY - bbox.min.y;
-
-        car.position.set(CAR_POSITION.x, groundOffset, CAR_POSITION.z);
-        if (pivotOffset) {
-            car.position.sub(pivotOffset);
-        }
+        // Drop the car to the ground plane using exact vertex bounds (rotated
+        // child nodes like dihedral doors inflate imprecise AABB corners by
+        // 20+ cm) and tire-column contact (ignoring stray origin vertices)
+        const bbox = new THREE.Box3().setFromObject(car, true);
+        const contactBottom =
+            this.getWheelGroundBottom(car, carOption) ?? bbox.min.y;
+        // the middle of the car, not its export's origin, stands on the
+        // turntable's centre
+        const center = bbox.getCenter(new THREE.Vector3());
+        car.position.set(-center.x, CAR_GROUND_Y - contactBottom, -center.z);
         car.updateMatrixWorld(true);
-
-        const size = new THREE.Vector3();
-        bbox.getSize(size);
-
-        const forward = new THREE.Vector3();
-        car.getWorldDirection(forward);
-        forward.y = 0;
-        if (forward.lengthSq() > 0) {
-            forward.normalize();
-        }
-        const backward = forward.clone().multiplyScalar(-1);
-        const carLength =
-            Math.abs(backward.x) * size.x +
-            Math.abs(backward.y) * size.y +
-            Math.abs(backward.z) * size.z;
-        const shiftDistance = (1 / 3) * carLength;
-        const shiftDirection =
-            carOption.id === TOYOTA_CROWN_ID ? forward : backward;
-
-        car.position.addScaledVector(shiftDirection, shiftDistance);
-        if (carOption.id === TOYOTA_CROWN_ID) {
-            car.position.addScaledVector(
-                backward,
-                carLength * TOYOTA_CROWN_BACK_SHIFT
-            );
-            const deskCenter = this.getDeskCenter();
-            const toDesk = deskCenter.sub(car.position);
-            toDesk.y = 0;
-            if (toDesk.lengthSq() > 0) {
-                toDesk.normalize();
-            }
-            const left = new THREE.Vector3().crossVectors(
-                toDesk,
-                new THREE.Vector3(0, 1, 0)
-            );
-            if (left.lengthSq() > 0) {
-                left.normalize();
-            }
-            const deskWidth =
-                Math.abs(toDesk.x) * size.x +
-                Math.abs(toDesk.y) * size.y +
-                Math.abs(toDesk.z) * size.z;
-            car.position.addScaledVector(
-                toDesk,
-                deskWidth * TOYOTA_CROWN_DESK_WIDTH_SHIFT
-            );
-            car.position.addScaledVector(
-                left,
-                carLength * TOYOTA_CROWN_FORWARD_SHIFT
-            );
-        }
-        car.position.add(this.getCarPositionOffset(carOption));
-        const mobileShiftFactor = this.getMobileCarBackShiftFactor();
-        if (mobileShiftFactor) {
-            car.position.addScaledVector(
-                shiftDirection,
-                carLength * mobileShiftFactor
-            );
-        }
 
         car.traverse((child) => {
             if (child instanceof THREE.Mesh) {
@@ -258,6 +241,12 @@ export default class Car {
                 child.receiveShadow = true;
             }
         });
+        addContactShadow(
+            this.application.renderer.instance,
+            car,
+            CAR_GROUND_Y,
+            FLOOR_Y + SHADOW_FLOOR_GAP - CAR_GROUND_Y
+        );
     }
 
     cloneMaterials(car: THREE.Object3D) {
@@ -275,32 +264,134 @@ export default class Car {
     }
 
     getCarScale(car: THREE.Object3D, carOption: CarOption) {
-        const rawLength = this.getModelLength(car);
-        if (!rawLength || !this.sceneUnitsPerMeter) {
-            return BASE_CAR_SCALE;
-        }
-
-        return (this.sceneUnitsPerMeter * carOption.lengthMeters) / rawLength;
-    }
-
-    getSceneUnitsPerMeter() {
-        const baseOption = carOptionsById[defaultCarId];
-        if (!baseOption) return 0;
-
-        const gltf = this.resources.items.gltfModel[baseOption.resourceName];
-        if (!gltf) return 0;
-
-        const baseLength = this.getModelLength(gltf.scene);
-        if (!baseLength || !baseOption.lengthMeters) return 0;
-
-        return (baseLength * BASE_CAR_SCALE) / baseOption.lengthMeters;
+        return (UNITS_PER_METRE * carOption.lengthMeters) / this.getModelLength(car);
     }
 
     getModelLength(model: THREE.Object3D) {
-        const bbox = new THREE.Box3().setFromObject(model);
+        const bbox = new THREE.Box3().setFromObject(model, true);
         const size = new THREE.Vector3();
         bbox.getSize(size);
         return Math.max(size.x, size.y, size.z);
+    }
+
+    // lowest vertex under each mapped wheel corner (matching RaceVehicle's
+    // getGeometricContactBottom so room and race sit on the same contact
+    // patches and stray body vertices below the tires cannot float the car)
+    getWheelGroundBottom(car: THREE.Object3D, carOption: CarOption) {
+        const map = carOption.race.wheelNodeMap;
+        if (!map) return null;
+        const normalize = (value: string) =>
+            value.toLowerCase().replace(/[^a-z0-9]+/g, '');
+        const findWheel = (hints?: string[]): THREE.Object3D | null => {
+            if (!hints?.length) return null;
+            const lowered = hints.map((h) => h.toLowerCase());
+            const normed = lowered.map(normalize);
+            let exact: THREE.Object3D | null = null;
+            let partial: THREE.Object3D | null = null;
+            car.traverse((child) => {
+                if (exact || !child.name) return;
+                const name = child.name.toLowerCase();
+                const norm = normalize(name);
+                for (let i = 0; i < lowered.length; i++) {
+                    if (name === lowered[i] || (normed[i] && norm === normed[i])) {
+                        exact = child;
+                        return;
+                    }
+                    if (
+                        !partial &&
+                        (name.includes(lowered[i]) ||
+                            (normed[i] && norm.includes(normed[i])))
+                    ) {
+                        partial = child;
+                    }
+                }
+            });
+            return exact || partial;
+        };
+
+        const wheelNodes = [
+            map.frontLeft,
+            map.frontRight,
+            map.rearLeft,
+            map.rearRight,
+        ]
+            .map(findWheel)
+            .filter((node): node is THREE.Object3D => Boolean(node));
+        if (wheelNodes.length < 2) return null;
+
+        const columns: Array<{
+            x: number;
+            z: number;
+            top: number;
+            half: number;
+            min: number;
+        }> = [];
+        const box = new THREE.Box3();
+        const center = new THREE.Vector3();
+        const size = new THREE.Vector3();
+        const expectedRadius =
+            carOption.race.wheelRadiusMeters *
+            UNITS_PER_METRE *
+            this.getCarScaleFactor(carOption);
+
+        wheelNodes.forEach((node) => {
+            box.setFromObject(node, true);
+            if (box.isEmpty()) return;
+            box.getCenter(center);
+            box.getSize(size);
+            const radius = Math.max(
+                Math.max(size.x, size.y, size.z) * 0.5,
+                expectedRadius * 0.85
+            );
+            columns.push({
+                x: center.x,
+                z: center.z,
+                top: center.y,
+                half: radius * 1.25,
+                min: Infinity,
+            });
+        });
+        if (columns.length < 2) return null;
+
+        const point = new THREE.Vector3();
+        car.traverse((child) => {
+            if (!(child instanceof THREE.Mesh) || !child.visible) return;
+            if (/shadow/i.test(child.name)) return;
+            const material = child.material;
+            if (!Array.isArray(material) && material?.transparent) return;
+            const position = child.geometry?.getAttribute('position');
+            if (!position) return;
+            box.setFromObject(child, true);
+            const near = columns.filter(
+                (col) =>
+                    box.min.y < col.top &&
+                    box.max.x >= col.x - col.half &&
+                    box.min.x <= col.x + col.half &&
+                    box.max.z >= col.z - col.half &&
+                    box.min.z <= col.z + col.half
+            );
+            if (!near.length) return;
+            for (let i = 0; i < position.count; i++) {
+                point
+                    .fromBufferAttribute(position, i)
+                    .applyMatrix4(child.matrixWorld);
+                near.forEach((col) => {
+                    if (
+                        point.y < col.min &&
+                        Math.abs(point.x - col.x) <= col.half &&
+                        Math.abs(point.z - col.z) <= col.half
+                    ) {
+                        col.min = point.y;
+                    }
+                });
+            }
+        });
+
+        const bottoms = columns
+            .map((col) => col.min)
+            .filter((y) => Number.isFinite(y));
+        if (bottoms.length < 2) return null;
+        return Math.min(...bottoms);
     }
 
     getCarRotation(carOption: CarOption) {
@@ -316,42 +407,12 @@ export default class Car {
         return 1;
     }
 
-    getCarPositionOffset(carOption: CarOption) {
-        if (carOption.id === TOYOTA_CROWN_ID) {
-            return TOYOTA_CROWN_POSITION_OFFSET.clone();
-        }
-        return new THREE.Vector3();
-    }
-
-    getMobileCarBackShiftFactor() {
-        return this.application.sizes.width < MOBILE_MAX_WIDTH
-            ? MOBILE_CAR_BACK_SHIFT
-            : 0;
-    }
-
-    getPivotOffset(bbox: THREE.Box3, carOption: CarOption) {
-        if (carOption.id !== TOYOTA_CROWN_ID) return null;
-        const center = new THREE.Vector3();
-        bbox.getCenter(center);
-        center.y = 0;
-        return center;
-    }
-
-    getDeskCenter() {
-        const deskModel = this.resources.items.gltfModel.computerSetupModel;
-        if (!deskModel) return new THREE.Vector3();
-        const bbox = new THREE.Box3().setFromObject(deskModel.scene);
-        const center = new THREE.Vector3();
-        bbox.getCenter(center);
-        return center;
-    }
-
     applyEnvironment(car: THREE.Object3D) {
         const envMap =
             this.resources.items.cubeTexture.environmentMapTexture ||
             undefined;
         if (!envMap) return;
-        envMap.encoding = THREE.sRGBEncoding;
+        envMap.colorSpace = THREE.SRGBColorSpace;
         car.traverse((child) => {
             if (
                 child instanceof THREE.Mesh &&
@@ -399,42 +460,10 @@ export default class Car {
         });
     }
 
-    applyGt63DecalDepthFix(car: THREE.Object3D, carOption: CarOption) {
-        if (carOption.id !== MERCEDES_GT63S_EDITION_ONE_ID) {
-            return;
-        }
-
-        car.traverse((child) => {
-            if (
-                !(child instanceof THREE.Mesh) ||
-                !child.material ||
-                Array.isArray(child.material)
-            ) {
-                return;
-            }
-
-            const material = child.material as THREE.MeshStandardMaterial;
-            const materialName = (material.name || '').toLowerCase();
-            const meshName = (child.name || '').toLowerCase();
-            const isDecalLike = GT63_DECAL_HINTS.some(
-                (hint) =>
-                    materialName.includes(hint) || meshName.includes(hint)
-            );
-            if (!isDecalLike) {
-                return;
-            }
-
-            material.polygonOffset = true;
-            material.polygonOffsetFactor = -4;
-            material.polygonOffsetUnits = -8;
-            material.depthWrite = false;
-            material.needsUpdate = true;
-            child.renderOrder = 4;
-        });
-    }
-
     applyMaterialStyling(car: THREE.Object3D, carOption: CarOption) {
-        if (carOption.id === MERCEDES_GT63S_EDITION_ONE_ID) {
+        // these come finished from their exports; the name rules below would
+        // turn the p1's rims (a material called 'material') blue
+        if (KEEP_EXPORT_MATERIALS.has(carOption.id)) {
             return;
         }
 
@@ -519,7 +548,7 @@ export default class Car {
                     material.metalness = 0.1;
                     material.roughness = 0.35;
                 } else if (windowNames.some((n) => name.includes(n))) {
-                    material.color.setHex(0x000000);
+                    setLegacyHex(material.color, 0x000000);
                     material.metalness = 0.2;
                     material.roughness = 0.12;
                     material.opacity = 0.45;
@@ -534,7 +563,7 @@ export default class Car {
                     material.roughness = 0.1;
                     material.envMapIntensity = 1.5;
                 } else if (tireNames.some((n) => name.includes(n))) {
-                    material.color.setHex(0x111111);
+                    setLegacyHex(material.color, 0x111111);
                     material.metalness = 0.05;
                     material.roughness = 0.9;
                 } else if (silverTrimNames.some((n) => name.includes(n))) {
@@ -552,28 +581,27 @@ export default class Car {
         }
     }
 
-    getGroundYFromScene() {
-        let groundY = Infinity;
-        this.scene.traverse((child) => {
-            if (child instanceof THREE.Mesh) {
-                const box = new THREE.Box3().setFromObject(child);
-                groundY = Math.min(groundY, box.min.y);
-            }
-        });
-        return groundY === Infinity ? 0 : groundY;
-    }
-
     addLights() {
-        const hemiLight = new THREE.HemisphereLight(0xffffff, 0x2a2a2a, 0.55);
+        const hemiLight = new THREE.HemisphereLight(
+            0xffffff,
+            legacyColor(0x2a2a2a),
+            0.55 * LEGACY_LIGHT_SCALE
+        );
         hemiLight.position.set(0, 6000, 0);
 
-        const keyLight = new THREE.DirectionalLight(0xffffff, 1.0);
+        const keyLight = new THREE.DirectionalLight(
+            0xffffff,
+            LEGACY_LIGHT_SCALE
+        );
         keyLight.position.set(8000, 11000, 5500);
         keyLight.target.position.set(0, 0, 0);
 
-        const rimLight = new THREE.DirectionalLight(0xffffff, 0.4);
+        const rimLight = new THREE.DirectionalLight(
+            0xffffff,
+            0.4 * LEGACY_LIGHT_SCALE
+        );
         rimLight.position.set(-9000, 7000, -5000);
-        rimLight.target.position.set(0, 0, -2000);
+        rimLight.target.position.set(0, 0, 0);
 
         this.scene.add(hemiLight);
         this.scene.add(keyLight);
@@ -582,19 +610,25 @@ export default class Car {
         this.scene.add(rimLight.target);
     }
 
+    // a click or a tap on the car drives it. a drag turns the view instead
     setupInteraction() {
         const canvas = this.application.renderer.instance.domElement;
-        window.addEventListener('mousedown', (event) => {
-            if (event.button !== 0 || !this.model) return;
+        const down = new THREE.Vector2();
+        const pointer = new THREE.Vector2();
+        canvas.addEventListener('pointerdown', (event) => {
+            down.set(event.clientX, event.clientY);
+        });
+        canvas.addEventListener('click', (event) => {
+            if (!this.model || this.application.camera.raceModeActive) return;
+            if (Math.hypot(event.clientX - down.x, event.clientY - down.y) > CLICK_SLOP) return;
             const rect = canvas.getBoundingClientRect();
-            const pointer = new THREE.Vector2(
+            pointer.set(
                 ((event.clientX - rect.left) / rect.width) * 2 - 1,
                 -((event.clientY - rect.top) / rect.height) * 2 + 1
             );
             this.raycaster.setFromCamera(pointer, this.camera);
-            const hit = this.raycaster.intersectObject(this.model, true);
-            if (hit.length > 0) {
-                this.application.camera.enableFreeCam();
+            if (this.raycaster.intersectObject(this.model, true).length > 0) {
+                UIEventBus.dispatch('showroom:drive', {});
             }
         });
     }

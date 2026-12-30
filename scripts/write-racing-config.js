@@ -6,14 +6,16 @@ const configPath = path.resolve(__dirname, '../static/config/racing.config.json'
 const first = (...values) =>
     values.find((value) => typeof value === 'string' && value.trim());
 
+// NORDSCHLEIFE_SUPABASE_* point at the racing game's own free project (its own
+// realtime quota, separate from webstrafe)
 const config = {
     supabaseUrl: first(
-        process.env.RACING_SUPABASE_URL,
+        process.env.NORDSCHLEIFE_SUPABASE_URL,
         process.env.SUPABASE_URL,
         process.env.NEXT_PUBLIC_SUPABASE_URL
     ),
     supabaseAnonKey: first(
-        process.env.RACING_SUPABASE_ANON_KEY,
+        process.env.NORDSCHLEIFE_SUPABASE_PUBLISHABLE_KEY,
         process.env.SUPABASE_ANON_KEY,
         process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY
     ),
@@ -25,7 +27,7 @@ const config = {
         'nordschleife_ghost_replays',
     lobbyChannelPrefix:
         first(process.env.RACING_LOBBY_CHANNEL_PREFIX) ||
-        'nordschleife_lobby_v1',
+        'nordschleife_lobby_v2',
 };
 
 if (!config.supabaseUrl || !config.supabaseAnonKey) {
@@ -36,6 +38,9 @@ if (!config.supabaseUrl || !config.supabaseAnonKey) {
         process.exit(0);
     }
 
+    // an empty config, so the page's fetch of it isn't a 404
+    fs.mkdirSync(path.dirname(configPath), { recursive: true });
+    fs.writeFileSync(configPath, '{}\n');
     console.log(
         '[racing-config] Supabase env vars not set; racing will use local leaderboard fallback.'
     );

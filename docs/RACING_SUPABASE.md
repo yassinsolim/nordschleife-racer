@@ -26,105 +26,104 @@ Important security note:
 - Use only the **anon public key** in this client config.
 - Never put a service-role key in frontend files.
 
-### Vercel setup
+### The racing project
 
-For Vercel, set these Project Settings -> Environment Variables and redeploy:
+The racing game has its own free Supabase organization and project, **Nordschleife**
+(ref `qdepbyxxzbdknkfgpwyl`, AWS `us-west-2`), so its Realtime messages count against
+its own 2M a month and can't use up the quota of the shared project that WebStrafe runs
+on (and the other way around). The old shared project (`axrljzcrlmliscstmctb`) keeps the
+pre-season laps as history.
 
-- `RACING_SUPABASE_URL`
-- `RACING_SUPABASE_ANON_KEY`
+### Build environment
+
+Set these in the build environment and redeploy:
+
+- `NORDSCHLEIFE_SUPABASE_URL` = `https://qdepbyxxzbdknkfgpwyl.supabase.co`
+- `NORDSCHLEIFE_SUPABASE_PUBLISHABLE_KEY` = the project's publishable key (Project Settings -> API Keys)
 - `RACING_LEADERBOARD_TABLE` (optional, defaults to `nordschleife_leaderboard`)
 - `RACING_GHOST_REPLAY_TABLE` (optional, defaults to `nordschleife_ghost_replays`)
-- `RACING_LOBBY_CHANNEL_PREFIX` (optional, defaults to `nordschleife_lobby_v1`)
+- `RACING_LOBBY_CHANNEL_PREFIX` (optional, defaults to `nordschleife_lobby_v2`)
+
+The old `RACING_SUPABASE_URL` / `RACING_SUPABASE_ANON_KEY` pointed at the shared project. The
+build no longer reads them.
 
 `npm run build` runs `scripts/write-racing-config.js` first. If the Supabase URL/key are set, it writes `static/config/racing.config.json`, then Webpack copies that file into `build/config/racing.config.json`.
 
-## 2) Secure leaderboard table
+The CSP `connect-src` in `site.json` and `bundler/webpack.dev.js` lists this project's https
+and wss origins, and only those.
 
-Run in Supabase SQL editor:
+## 2) Tables, RLS and grants
 
-```sql
-create table if not exists public.nordschleife_leaderboard (
-  id uuid primary key default gen_random_uuid(),
-  name text not null check (char_length(name) between 1 and 16),
-  lap_time_ms integer not null check (lap_time_ms between 1000 and 7200000),
-  car_id text not null check (char_length(car_id) between 1 and 64),
-  created_at timestamptz not null default now()
-);
+Run `supabase/racing.sql` in the project's SQL editor. It is safe to run again, and sets up:
 
-alter table public.nordschleife_leaderboard enable row level security;
+- `nordschleife_leaderboard`: public read, public insert through RLS checks: name 1 to 16
+  chars with no control characters, lap 3 minutes to 2 hours (the client's own floor), and a
+  `car_id` that is one of the game's cars plus the season tag and an optional garage tune code
+  (`nordschleife_valid_car_id`; add a car there when `carOptions.ts` gets one).
+- A trigger caps inserts at 30 laps per 10 minutes per client, and 300 per 10 minutes overall
+  as a backstop. The client is the address Supabase's edge sets in `sb-forwarded-for`, else
+  `cf-connecting-ip`, with IPv6 grouped by /64. Not `x-forwarded-for`: Supabase keeps whatever
+  the client sent as its first entry. `sb-forwarded-for` is overwritten with the real address,
+  and Cloudflare refuses a request that sets `cf-connecting-ip` itself (checked on the live
+  project in September 2026).
+- `nordschleife_ghost_replays`: public read, insert and update (the client upserts), but only
+  for a real lap with the same car and lap time, 8 to 5001 samples, every sample an object and
+  at most 2 MB (a real 10 minute lap is about 1 MB). A ghost can only be replaced in the 15 minutes after it's written.
+- Verified laps: a lap row's `verified` starts false (the api can't insert it true) and a
+  trigger on the ghost sets it once the ghost drove the whole ring forward from the line (200
+  checkpoints in order, `nordschleife_replay_drives_lap`). The game's boards only read
+  verified laps. The checkpoints are written from the track data by
+  `node scripts/track/checkpoints.mjs`; rerun it and this file when the ring changes.
+- `nordschleife_removed_laps`: laps taken off the board and why, public read only. Remove a
+  lap from the SQL editor (the api can't) with
+  `select public.nordschleife_remove_lap('<lap id>', '<why, shown to the player>');`, which
+  lists it there and deletes it with its ghost. The player's device tells them the next time
+  they race.
+- `nordschleife_rate_events`: private, no access for the browser roles. Rows have a `kind`
+  (`lap` for laps and drift runs, `player` for profile saves), each counted on its own by
+  `racing_rate_limit`.
+- `racing_players`: driver profiles (name, badge, color, race number, bio, the car shown off,
+  and a `garage` of each set up car's look and tune codes). Public to read except `key_hash`
+  and `password_hash` (column grants, so the api has to name the columns it reads). The
+  browser can't write the table: `racing_save_player(id, key, profile)` makes a profile, or
+  changes one with a key that opens it (only keys' sha256 are stored), checking every field and
+  capping saves at 60 per 10 minutes per client. `racing_delete_player(id, key)` takes one off;
+  its laps stay with `player_id` cleared.
+- One player to a name, in any case (a unique index on `lower(btrim(name))`).
+  `racing_name_free(name, id)` tells the game before it saves, a save with another's name is
+  23505, and players that shared a name before keep it for the first one and get the next free
+  one ("yass 2") otherwise.
+- Signing in on other devices: `racing_set_password(id, key, password)` keeps a bcrypt hash
+  (pgcrypto, 8 to 72 characters). `racing_sign_in(name, password, key, from id, from key)`
+  adds the device's own key to `racing_player_keys` (private) and, given the device's player
+  before with its key, moves that one's laps and runs over and deletes it. A wrong name or
+  password returns `signed_in` false rather than raising, so the try stays counted: 30 per
+  client, and 10 per client and 20 in all on one player, per 10 minutes. `racing_sign_out(id,
+  key)` stops that device's key opening the player, and `racing_account(id, key)` says whether
+  it has a password. There's no email, so a forgotten password is changed from a device that's
+  still signed in.
+- `player_id` on laps and drift runs: a trigger sets it from the `x-player-id` and
+  `x-player-key` request headers when the key opens the player (a device that hasn't saved its
+  profile yet gets one with the lap's name, or the next free one), and clears whatever the row
+  said otherwise. A lap without a player can't carry a player's name (23505). The SQL editor
+  sends no headers and keeps what it's given. Old laps have no player.
+- The boards are each driver's best: `nordschleife_board(season, tuned, car)` returns the
+  fastest verified lap per driver (stock or tuned, every car or one) for the api to order and
+  page, and `drift_park_board(season)` the best run per driver. A driver is their profile's
+  name, or the lap's for laps without a profile, in any case (`racing_driver`).
+  `nordschleife_lap_standing(lap id)` says how a lap just sent stands: verified or not, the
+  driver's best on its board before it, and where their best is now of how many drivers. All
+  three run as the caller, so they only see what anon can read.
+- Grants: anon/authenticated get select + insert on laps and select + insert + update on
+  ghosts, select on removed laps, select on the players' public columns, execute on the two
+  player functions and the board functions, nothing else (no delete, truncate or update on
+  laps).
+- The leaderboard table in the `supabase_realtime` publication, so boards refresh when laps
+  are added, verified or removed.
 
-drop policy if exists "public read laps" on public.nordschleife_leaderboard;
-drop policy if exists "public insert laps" on public.nordschleife_leaderboard;
-
-create policy "public read laps"
-on public.nordschleife_leaderboard
-for select
-to anon, authenticated
-using (true);
-
-create policy "public insert laps"
-on public.nordschleife_leaderboard
-for insert
-to anon, authenticated
-with check (
-  char_length(name) between 1 and 16
-  and lap_time_ms between 1000 and 7200000
-  and char_length(car_id) between 1 and 64
-);
-```
-
-## 3) Realtime for leaderboard updates
-
-In Supabase:
-
-- Database -> Replication -> enable replication for `public.nordschleife_leaderboard`
-
-The app subscribes to `INSERT` events and refreshes leaderboard automatically when anyone submits a lap.
-
-## 3b) Ghost replay table for leaderboard #1 ghost
-
-Run in Supabase SQL editor:
-
-```sql
-create table if not exists public.nordschleife_ghost_replays (
-  lap_id uuid primary key references public.nordschleife_leaderboard(id) on delete cascade,
-  lap_time_ms integer not null check (lap_time_ms between 1000 and 7200000),
-  car_id text not null check (char_length(car_id) between 1 and 64),
-  samples jsonb not null,
-  created_at timestamptz not null default now()
-);
-
-alter table public.nordschleife_ghost_replays enable row level security;
-
-drop policy if exists "public read ghost replays" on public.nordschleife_ghost_replays;
-drop policy if exists "public insert ghost replays" on public.nordschleife_ghost_replays;
-
-create policy "public read ghost replays"
-on public.nordschleife_ghost_replays
-for select
-to anon, authenticated
-using (true);
-
-create policy "public insert ghost replays"
-on public.nordschleife_ghost_replays
-for insert
-to anon, authenticated
-with check (
-  lap_time_ms between 1000 and 7200000
-  and char_length(car_id) between 1 and 64
-);
-
-drop policy if exists "public update ghost replays" on public.nordschleife_ghost_replays;
-create policy "public update ghost replays"
-on public.nordschleife_ghost_replays
-for update
-to anon, authenticated
-using (true)
-with check (
-  lap_time_ms between 1000 and 7200000
-  and char_length(car_id) between 1 and 64
-);
-```
+Test it locally first (docker, nothing touches the real project): `./scripts/test-racing-sql.sh`.
+The Supabase CLI can also run it on the live project:
+`supabase db query --linked --project-ref qdepbyxxzbdknkfgpwyl -f supabase/racing.sql`.
 
 ## 4) Realtime for multiplayer lobbies
 

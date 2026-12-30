@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <style>
+    body {
+      background-color: rgb(0, 0, 0);
+      margin: 0;
+    }
+
+    #overlay {
+      pointer-events: none;
+    }
+
+    #ui-app {
+      width: 100%;
+      height: 100%;
+      position: relative;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      box-sizing: border-box;
+    }
+
+    #ui {
+      position: absolute;
+      overflow: hidden;
+      top: 0;
+      left: 0;
+      width: 100%;
+      height: 100%;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      box-sizing: border-box;
+    }
+  </style>
+
+  <title>Nordschleife Racer</title>
+  <meta name="description" content="Drive 22 cars around the Nürburgring Nordschleife in your browser: day, sunset and night laps, a tuning garage, ghosts and multiplayer.">
+
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Nordschleife Racer">
+  <meta property="og:url" content="https://yassin.app/">
+  <meta property="og:title" content="Nordschleife Racer">
+  <meta property="og:description" content="Drive 22 cars around the Nürburgring Nordschleife in your browser: day, sunset and night laps, a tuning garage, ghosts and multiplayer.">
+  <meta property="og:image" content="https://raw.githubusercontent.com/yassinsolim/nordschleife-racer/main/static/images/og-image.jpg">
+  <meta property="og:image:type" content="image/jpeg">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="A graphite Mercedes-AMG C43 Coupe on the Nordschleife">
+
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Nordschleife Racer">
+  <meta name="twitter:description" content="Drive 22 cars around the Nürburgring Nordschleife in your browser: day, sunset and night laps, a tuning garage, ghosts and multiplayer.">
+  <meta name="twitter:image" content="https://raw.githubusercontent.com/yassinsolim/nordschleife-racer/main/static/images/og-image.jpg">
+  <meta name="twitter:image:alt" content="A graphite Mercedes-AMG C43 Coupe on the Nordschleife">
+
+  <meta name="theme-color" content="#0e0f12">
+  <link rel="icon" href="../static/favicon.ico" sizes="32x32">
+</head>
+
+<body>
+  <div id="webgl"></div>
+  <div id="overlay"></div>
+  <div id="ui"></div>
+</body>
+
+</html>

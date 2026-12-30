@@ -1,4 +1,6 @@
 import * as THREE from 'three';
+import type { GlassZone } from './CarFinish';
+import { setLegacyHex } from './LegacyColor';
 
 const M5_GLASS_MATERIAL_HINT = 'bmat_glass1';
 const M5_SIDE_WINDOW_MESH_HINTS = [
@@ -7,9 +9,12 @@ const M5_SIDE_WINDOW_MESH_HINTS = [
 ];
 const M5_REAR_GLASS_MESH_HINT = 'sm_rearkit_0000_001';
 const M5_REAR_GLASS_WINDOW_MIN_Y = 83;
-const M5_FRONT_WINDSHIELD_MIN_X = 45;
+// the glass has nothing between the rear window (x -42) and the top of the
+// windshield (x 27)
+const M5_FRONT_WINDSHIELD_MIN_X = 0;
 
 type TintSettings = {
+    zone: GlassZone;
     color: number;
     opacity: number;
     metalness: number;
@@ -18,19 +23,21 @@ type TintSettings = {
 };
 
 const M5_SIDE_AND_REAR_WINDOW_TINT: TintSettings = {
+    zone: 'surround',
     color: 0x05070c,
-    opacity: 0.72,
-    metalness: 0.35,
-    roughness: 0.08,
-    envMapIntensity: 0.85,
+    opacity: 0.8,
+    metalness: 0,
+    roughness: 0.02,
+    envMapIntensity: 0.5,
 };
 
 const M5_FRONT_WINDSHIELD_TINT: TintSettings = {
+    zone: 'windshield',
     color: 0x080b12,
-    opacity: 0.32,
-    metalness: 0.25,
-    roughness: 0.08,
-    envMapIntensity: 0.7,
+    opacity: 0.5,
+    metalness: 0,
+    roughness: 0.02,
+    envMapIntensity: 0.5,
 };
 
 const applyGlassTint = (
@@ -39,13 +46,15 @@ const applyGlassTint = (
 ) => {
     material.map = null;
     material.alphaMap = null;
-    material.color.setHex(tint.color);
+    setLegacyHex(material.color, tint.color);
     material.metalness = tint.metalness;
     material.roughness = tint.roughness;
     material.opacity = tint.opacity;
     material.transparent = true;
     material.depthWrite = false;
     material.envMapIntensity = tint.envMapIntensity;
+    material.userData.tintZone = tint.zone;
+    material.userData.tintOpacity = tint.opacity;
     material.needsUpdate = true;
 };
 
