@@ -12,14 +12,37 @@ declare
   lap uuid;
   ok boolean;
   samples jsonb := (select jsonb_agg(jsonb_build_object('t', g * 100, 'x', g, 'y', 0, 'z', 0, 'qx', 0, 'qy', 0, 'qz', 0, 'qw', 1)) from generate_series(0, 9) g);
+  player uuid := gen_random_uuid();
+  headers text := json_build_object('sb-forwarded-for', '203.0.113.9', 'x-player-id', player, 'x-player-key', repeat('g', 43))::text;
+  n integer;
 begin
+  perform set_config('request.headers', headers, true);
   set local role anon;
-  insert into public.nordschleife_leaderboard (name, lap_time_ms, car_id) values ('QA racer', 480123, 'bmw-e92-m3@v3') returning id into lap;
+  insert into public.nordschleife_leaderboard (name, lap_time_ms, car_id) values ('QA ghost owner', 480123, 'bmw-e92-m3@v3') returning id into lap;
+
+  -- only the lap's player may send its ghost, first or again
+  foreach headers in array array['{"sb-forwarded-for": "203.0.113.9"}',
+    json_build_object('sb-forwarded-for', '203.0.113.9', 'x-player-id', player, 'x-player-key', repeat('h', 43))::text] loop
+    perform set_config('request.headers', headers, true);
+    begin
+      insert into public.nordschleife_ghost_replays (lap_id, lap_time_ms, car_id, samples) values (lap, 480123, 'bmw-e92-m3@v3', samples);
+      ok := true;
+    exception when insufficient_privilege then ok := false;
+    end;
+    if ok then raise exception 'someone else sent the ghost of a player''s lap'; end if;
+  end loop;
+  headers := json_build_object('sb-forwarded-for', '203.0.113.9', 'x-player-id', player, 'x-player-key', repeat('g', 43))::text;
+  perform set_config('request.headers', headers, true);
 
   -- a matching ghost goes in and can be replaced (the client upserts)
   insert into public.nordschleife_ghost_replays (lap_id, lap_time_ms, car_id, samples) values (lap, 480123, 'bmw-e92-m3@v3', samples);
   insert into public.nordschleife_ghost_replays (lap_id, lap_time_ms, car_id, samples) values (lap, 480140, 'bmw-e92-m3@v3', samples)
     on conflict (lap_id) do update set samples = excluded.samples, lap_time_ms = excluded.lap_time_ms;
+  perform set_config('request.headers', '{"sb-forwarded-for": "203.0.113.9"}', true);
+  update public.nordschleife_ghost_replays set lap_time_ms = lap_time_ms where lap_id = lap;
+  get diagnostics n = row_count;
+  if n > 0 then raise exception 'someone else replaced the ghost of a player''s lap'; end if;
+  perform set_config('request.headers', headers, true);
 
   -- a ghost for a different car or time is refused
   begin
@@ -54,6 +77,7 @@ declare
   ok boolean;
   lap uuid;
   bad record;
+  saved text;
 begin
   set local role anon;
   for bad in
@@ -66,21 +90,23 @@ begin
       ('QA', 400000, 'bmw-e92-m3@v3~tNOT_ok', 'a bad tune code'),
       ('QA', 400000, 'bmw-e92-m3@v3; drop', 'junk after the car id'),
       ('   ', 400000, 'bmw-e92-m3@v3', 'a blank name'),
-      (E'QA\u0007x', 400000, 'bmw-e92-m3@v3', 'a control character in the name'),
       ('seventeen chars!!', 400000, 'bmw-e92-m3@v3', 'a 17 character name')
     ) as t(name, ms, car, what)
   loop
     begin
       insert into public.nordschleife_leaderboard (name, lap_time_ms, car_id) values (bad.name, bad.ms, bad.car);
       ok := true;
-    exception when check_violation or insufficient_privilege then ok := false;
+    exception when check_violation or insufficient_privilege or invalid_parameter_value then ok := false;
     end;
     if ok then raise exception '% was accepted', bad.what; end if;
   end loop;
 
   -- the edges and a tuned lap are fine
   insert into public.nordschleife_leaderboard (name, lap_time_ms, car_id) values ('QA', 180000, 'toyota-crown-platinum@v3');
-  insert into public.nordschleife_leaderboard (name, lap_time_ms, car_id) values ('QA hyper', 180000, 'porsche-918-spyder@v4~t0a1b2c3d4ex4');
+  -- a control character is stripped from the name, not refused
+  insert into public.nordschleife_leaderboard (name, lap_time_ms, car_id) values (E'QA\u0007 hyper', 180000, 'porsche-918-spyder@v4~t0a1b2c3d4ex4') returning name into saved;
+  if saved <> 'QA hyper' then raise exception 'a control character stayed in the name'; end if;
+  insert into public.nordschleife_leaderboard (name, lap_time_ms, car_id) values ('QA c43', 400000, 'amg-c43-coupe@v3');
   insert into public.nordschleife_leaderboard (name, lap_time_ms, car_id) values ('QA w16', 180000, 'bugatti-chiron-super-sport@v4~t0a1b2c3d4exj21');
   insert into public.nordschleife_leaderboard (name, lap_time_ms, car_id) values ('QA tuned', 400000, 'amg-one@v3~t0a1b2c3d4e') returning id into lap;
 
@@ -104,6 +130,15 @@ begin
   insert into public.nordschleife_ghost_replays (lap_id, lap_time_ms, car_id, samples)
     values (lap, 400000, 'amg-one@v3~t0a1b2c3d4e',
       (select jsonb_agg(jsonb_build_object('t', g * 100, 'x', g, 'y', 0, 'z', 0, 'qx', 0, 'qy', 0, 'qz', 0, 'qw', 1)) from generate_series(0, 9) g));
+  -- this lap is nobody's: its first ghost stays
+  begin
+    insert into public.nordschleife_ghost_replays (lap_id, lap_time_ms, car_id, samples)
+      select lap_id, lap_time_ms, car_id, samples from public.nordschleife_ghost_replays where lap_id = lap
+      on conflict (lap_id) do update set samples = excluded.samples;
+    ok := true;
+  exception when insufficient_privilege then ok := false;
+  end;
+  if ok then raise exception 'the ghost of a guest''s lap was replaced'; end if;
   reset role;
 end $$;
 
@@ -210,7 +245,7 @@ begin
     begin
       insert into public.drift_park_scores (name, score, lap_time_ms, car_id) values (bad.name, bad.score, bad.ms, bad.car);
       ok := true;
-    exception when check_violation or insufficient_privilege then ok := false;
+    exception when check_violation or insufficient_privilege or invalid_parameter_value then ok := false;
     end;
     if ok then raise exception '% was accepted', bad.what; end if;
   end loop;
@@ -227,7 +262,8 @@ end $$;
 -- the line. a full lap is verified; backing over the line and coming back up
 -- the straight (the 5:02 of october 2026), half a lap, or a ghost whose clock
 -- doesn't end on the lap's time aren't. the api can't insert a verified lap
-select set_config('request.headers', '{"sb-forwarded-for": "203.0.113.120"}', false);
+select set_config('request.headers', json_build_object('sb-forwarded-for', '203.0.113.120',
+  'x-player-id', gen_random_uuid(), 'x-player-key', repeat('v', 43))::text, false);
 do $$
 declare
   cp integer[] := public.nordschleife_lap_checkpoints();
@@ -795,6 +831,28 @@ begin
     raise exception 'the drift board was %', got;
   end if;
   reset role;
+
+
+  -- Column grant check: anon cannot insert or update created_at on ghost replays
+  if has_column_privilege('anon', 'public.nordschleife_ghost_replays', 'created_at', 'INSERT')
+     or has_column_privilege('anon', 'public.nordschleife_ghost_replays', 'created_at', 'UPDATE') then
+    raise exception 'anon must not have insert/update privilege on ghost created_at';
+  end if;
+  if not has_column_privilege('anon', 'public.nordschleife_ghost_replays', 'samples', 'INSERT')
+     or not has_column_privilege('anon', 'public.nordschleife_ghost_replays', 'samples', 'UPDATE') then
+    raise exception 'anon must retain insert/update privilege on ghost samples';
+  end if;
+
+  -- Guest name with zero-width / bidi characters cannot bypass taken-name check
+  perform set_config('request.headers', '{"sb-forwarded-for":"198.51.100.77"}', true);
+  begin
+    insert into public.nordschleife_leaderboard (name, lap_time_ms, car_id)
+      values (E'QA Pro\u200b', 410000, 'bmw-e92-m3@v99');
+    raise exception 'zero-width guest name bypassed taken-name check';
+  exception when unique_violation then
+    null;
+  end;
+  perform set_config('request.headers', '', true);
 
   delete from public.nordschleife_leaderboard where car_id like '%@v9%';
   delete from public.drift_park_scores where car_id like '%@d99%';
